@@ -1,0 +1,60 @@
+diff --git a/bsd/dev/sweet_wifi_asteroids.c b/bsd/dev/sweet_wifi_asteroids.c
+index 0471f19..237f033 100644
+--- a/bsd/dev/sweet_wifi_asteroids.c
++++ b/bsd/dev/sweet_wifi_asteroids.c
+@@ -27,7 +27,11 @@ void sweet_wifi_asteroids_probe(void);
+ #define AST_SCM_SVC_PIL         0x02U
+ #define AST_SCM_PAS_IS_SUPP     0x07U
+ #define AST_SCM_INTERRUPTED     1ULL
+-#define AST_PAS_ID_WPSS         24ULL           /* Qualcomm WPSS (WCN6750) */
++#define AST_PAS_ID_WPSS         6ULL            /* Qualcomm WPSS (SM7635/sc7280/ravelin) */
++#define AST_PAS_ID_WPSS_ALT     24ULL
++#define AST_TLMM_BASE           0x0f100000ULL
++#define AST_BT_SW_CTRL_GPIO     45U             /* 0x2d */
++#define AST_BT_RESET_GPIO       53U             /* 0x35 */
+ 
+ struct ast_smem_ptable_entry {
+ 	uint32_t offset;
+@@ -99,10 +103,26 @@ sweet_wifi_asteroids_probe(void)
+ 
+ 	printf("SWEET WIFI-AST: WCN6750/WPSS Phase 1 probe (mode=%d)\n", mode);
+ 
+-	uint64_t pas_val = 0;
+-	uint64_t pas_rc = ast_wifi_pas_supported(AST_PAS_ID_WPSS, &pas_val);
+-	printf("SWEET WIFI-AST: SCM PAS_IS_SUPPORTED(WPSS=%llu) -> status=%#llx supported=%llu\n",
+-	    (unsigned long long)AST_PAS_ID_WPSS, (unsigned long long)pas_rc, (unsigned long long)pas_val);
++	uint64_t pas_val = 0, pas_rc;
++	const uint64_t pas_try[] = { AST_PAS_ID_WPSS, 15ULL, AST_PAS_ID_WPSS_ALT };
++	for (unsigned k = 0; k < sizeof(pas_try) / sizeof(pas_try[0]); k++) {
++		pas_val = 0;
++		pas_rc = ast_wifi_pas_supported(pas_try[k], &pas_val);
++		printf("SWEET WIFI-AST: SCM PAS_IS_SUPPORTED(%llu) -> status=%#llx supported=%llu\n",
++		    (unsigned long long)pas_try[k], (unsigned long long)pas_rc, (unsigned long long)pas_val);
++	}
++
++	uint64_t g_sw_pa = AST_TLMM_BASE + (uint64_t)AST_BT_SW_CTRL_GPIO * 0x1000ULL;
++	uint64_t g_rst_pa = AST_TLMM_BASE + (uint64_t)AST_BT_RESET_GPIO * 0x1000ULL;
++	vm_offset_t g_sw_pg = ml_io_map((vm_offset_t)(g_sw_pa & ~0x3fffULL), 0x4000);
++	vm_offset_t g_rst_pg = ml_io_map((vm_offset_t)(g_rst_pa & ~0x3fffULL), 0x4000);
++	if (g_sw_pg && g_rst_pg) {
++		vm_offset_t g_sw = g_sw_pg + (vm_offset_t)(g_sw_pa & 0x3fffULL);
++		vm_offset_t g_rst = g_rst_pg + (vm_offset_t)(g_rst_pa & 0x3fffULL);
++		printf("SWEET WIFI-AST: BT gpio45(sw_ctrl) cfg=0x%x io=0x%x; gpio53(rst) cfg=0x%x io=0x%x\n",
++		    *(const volatile uint32_t *)g_sw, *(const volatile uint32_t *)(g_sw + 4),
++		    *(const volatile uint32_t *)g_rst, *(const volatile uint32_t *)(g_rst + 4));
++	}
+ 
+ 	vm_offset_t smem_va = ml_io_map((vm_offset_t)AST_SMEM_PA, (vm_size_t)AST_SMEM_SIZE);
+ 	if (smem_va == 0) {
+@@ -131,6 +151,11 @@ sweet_wifi_asteroids_probe(void)
+ 			if (h0 == 0 || h1 == 0) {
+ 				printf("SWEET WIFI-AST: SMEM part[%u] hosts=(%u,%u) off=0x%x sz=0x%x\n",
+ 				    i, h0, h1, off, sz);
++				if ((h0 == 13 || h1 == 13) && off + 0x20 <= AST_SMEM_SIZE) {
++					const volatile uint32_t *p = (const volatile uint32_t *)(smem_va + off);
++					printf("SWEET WIFI-AST: WPSS SMEM words[0..3]=0x%08x 0x%08x 0x%08x 0x%08x\n",
++					    p[0], p[1], p[2], p[3]);
++				}
+ 			}
+ 		}
+ 	}

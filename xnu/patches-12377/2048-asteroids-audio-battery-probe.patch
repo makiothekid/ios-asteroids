@@ -1,0 +1,235 @@
+diff --git a/bsd/dev/sweet_audio_asteroids.c b/bsd/dev/sweet_audio_asteroids.c
+index b244177..c26fb81 100644
+--- a/bsd/dev/sweet_audio_asteroids.c
++++ b/bsd/dev/sweet_audio_asteroids.c
+@@ -1,14 +1,16 @@
+ /*
+- * Nothing Phone (3a) "asteroids" (SM7635 volcano): Phase 1 Audio (ADSP PAS + TFA98xx) bring-up probe.
+- * Boot-arg: sweetaudio_ast=1 (off by default; read-only TrustZone SCM PAS query + TLMM pin survey).
++ * Nothing Phone (3a) "asteroids" (SM7635 volcano): Audio (ADSP + TFA98xx) & PMIC/SPMI Phase 2 probe.
++ * Boot-arg: sweetaudio_ast=1 (off by default; read-only TrustZone SCM PAS query, SMEM, TLMM, GCC, SPMI v7 map).
+  *
+- * Hardware map from live DT (/sys/firmware/fdt):
++ * Hardware map from live DT (/sys/firmware/fdt) & gcc-volcano.c:
+  *   - adsp_pas:          0x03000000 + 0x10000, adspslpi_mem 0x99300000 + 0x2800000 (40 MiB, PAS ID 1)
+- *   - glink-edge:        remote-pid = 2, label = "adsp" / "lpass", channels = "IPCRTR" / GPR (spf_core, audio-pkt)
+- *   - qupv3_se13_i2c:    0x00898000 + 0x4000
++ *   - adsp_dtb:          PAS ID 36 (0x24)
++ *   - qcom,smem:         0x81d00000 + 0x200000 (APSS<->ADSP hosts=(0,2))
++ *   - qupv3_se13_i2c:    0x00898000 + 0x4000, clock gcc_qupv3_wrap1_s6 CBCR @ GCC + 0x1e62c
+  *   - tfa98xx@34:        reset-gpio = TLMM 141 (0x8d)
+  *   - tfa98xx@35:        reset-gpio = TLMM 142 (0x8e)
+  *   - TLMM base:         0x0f100000 + gpio * 0x1000
++ *   - SPMI Arbiter v7:   core 0x0c400000 (map +0x2000+4*i), cnfg 0x0c42d000 (+4*i), 0x380 APIDs
+  */
+ #include <stdint.h>
+ #include <stdbool.h>
+@@ -25,11 +27,67 @@ void sweet_audio_asteroids_probe(void);
+ #define AST_SCM_PAS_IS_SUPP     0x07U
+ #define AST_SCM_INTERRUPTED     1ULL
+ #define AST_PAS_ID_ADSP         1ULL            /* Qualcomm ADSP / LPASS */
++#define AST_PAS_ID_ADSP_DTB     36ULL           /* ADSP device-tree blob PAS */
++
++#define AST_SMEM_PA             0x81d00000ULL
++#define AST_SMEM_SIZE           0x00200000ULL
++#define AST_SMEM_TOC_OFF        (AST_SMEM_SIZE - 0x1000ULL)
++#define AST_SMEM_TOC_MAGIC      0x434f5424U     /* "$TOC" */
++
++#define AST_GCC_PA              0x00100000ULL
++#define AST_QUPV3_SE13_CBCR     0x1e62cU
++#define AST_QUPV3_SE13_PA       0x00898000ULL
++#define AST_CBCR_CLK_OFF        (1u << 31)
+ 
+ #define AST_TLMM_BASE           0x0f100000ULL
+ #define AST_TFA0_RST_GPIO       141U            /* 0x8d: tfa98xx@34 */
+ #define AST_TFA1_RST_GPIO       142U            /* 0x8e: tfa98xx@35 */
+ 
++#define AST_SPMI_CORE_PA        0x0c400000ULL
++#define AST_SPMI_CNFG_PA        0x0c42d000ULL
++#define AST_SPMI_APID_MAP_OFF   0x2000U
++#define AST_SPMI_MAX_APIDS      0x380U
++
++#ifndef PAGE_SIZE
++#define PAGE_SIZE               0x4000ULL
++#define PAGE_MASK               (PAGE_SIZE - 1ULL)
++#endif
++
++struct ast_audio_smem_entry {
++	uint32_t offset;
++	uint32_t size;
++	uint32_t flags;
++	uint16_t host0;
++	uint16_t host1;
++	uint32_t cacheline;
++	uint32_t reserved[7];
++};
++
++struct ast_audio_smem_ptable {
++	uint32_t magic;
++	uint32_t version;
++	uint32_t num_entries;
++	uint32_t reserved[5];
++	struct ast_audio_smem_entry entry[32];
++};
++
++static inline vm_offset_t
++ast_audio_map(uint64_t pa, vm_size_t sz)
++{
++	uint64_t off = pa & PAGE_MASK;
++	vm_size_t map_sz = (vm_size_t)((off + (uint64_t)sz + PAGE_MASK) & ~PAGE_MASK);
++	vm_offset_t va = ml_io_map((vm_offset_t)(pa & ~PAGE_MASK), map_sz);
++	return va ? (va + (vm_offset_t)off) : 0;
++}
++
++static inline uint32_t
++ast_audio_rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(const volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
+ static void
+ ast_audio_smc(uint64_t r[8])
+ {
+@@ -71,16 +129,114 @@ ast_audio_pas_supported(uint64_t pas_id, uint64_t *val_out)
+ static void
+ ast_audio_probe_gpio(const char *label, uint32_t gpio)
+ {
+-	vm_offset_t va = ml_io_map((vm_offset_t)(AST_TLMM_BASE + (uint64_t)gpio * 0x1000ULL), 0x1000);
++	vm_offset_t va = ast_audio_map(AST_TLMM_BASE + (uint64_t)gpio * 0x1000ULL, 0x10);
+ 	if (va == 0) {
+ 		printf("SWEET AUDIO-AST: %s gpio %u map failed\n", label, gpio);
+ 		return;
+ 	}
+-	uint32_t cfg = *(const volatile uint32_t *)(va + 0x0);
+-	uint32_t io  = *(const volatile uint32_t *)(va + 0x4);
++	uint32_t cfg = ast_audio_rd32(va, 0x0);
++	uint32_t io  = ast_audio_rd32(va, 0x4);
+ 	printf("SWEET AUDIO-AST: %s gpio=%u cfg=0x%x io=0x%x\n", label, gpio, cfg, io);
+ }
+ 
++static void
++ast_audio_probe_smem(void)
++{
++	vm_offset_t smem_va = ast_audio_map(AST_SMEM_PA, AST_SMEM_SIZE);
++	if (!smem_va) {
++		printf("SWEET AUDIO-AST: SMEM map failed\n");
++		return;
++	}
++	const volatile struct ast_audio_smem_ptable *toc =
++	    (const volatile struct ast_audio_smem_ptable *)(smem_va + AST_SMEM_TOC_OFF);
++	uint32_t magic = toc->magic;
++	uint32_t nent = toc->num_entries;
++	if (magic != AST_SMEM_TOC_MAGIC || nent > 32) {
++		printf("SWEET AUDIO-AST: SMEM TOC invalid magic=0x%08x entries=%u\n", magic, nent);
++		return;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		uint16_t h0 = toc->entry[i].host0;
++		uint16_t h1 = toc->entry[i].host1;
++		uint32_t off = toc->entry[i].offset;
++		uint32_t sz = toc->entry[i].size;
++		if (sz != 0 && ((h0 == 0 && h1 == 2) || (h0 == 2 && h1 == 0))) {
++			printf("SWEET AUDIO-AST: ADSP SMEM part[%u] hosts=(%u,%u) off=0x%x sz=0x%x\n",
++			    i, h0, h1, off, sz);
++			if (off + 0x20 <= AST_SMEM_SIZE) {
++				const volatile uint32_t *p = (const volatile uint32_t *)(smem_va + off);
++				printf("SWEET AUDIO-AST: ADSP SMEM words[0..3]=0x%08x 0x%08x 0x%08x 0x%08x\n",
++				    p[0], p[1], p[2], p[3]);
++			}
++		}
++	}
++}
++
++static void
++ast_audio_probe_se13(int mode)
++{
++	vm_offset_t cbcr_va = ast_audio_map(AST_GCC_PA + AST_QUPV3_SE13_CBCR, 4);
++	if (!cbcr_va) {
++		return;
++	}
++	uint32_t cbcr = ast_audio_rd32(cbcr_va, 0);
++	printf("SWEET AUDIO-AST: gcc_qupv3_wrap1_s6 CBCR=0x%08x (%s)\n",
++	    cbcr, (cbcr & AST_CBCR_CLK_OFF) ? "off" : "on");
++	if (mode >= 2 && !(cbcr & AST_CBCR_CLK_OFF)) {
++		vm_offset_t se13 = ast_audio_map(AST_QUPV3_SE13_PA, 0x1000);
++		if (se13) {
++			printf("SWEET AUDIO-AST: qupv3_se13 GENI_STATUS=0x%08x SE_PROTO=0x%08x\n",
++			    ast_audio_rd32(se13, 0x40U), ast_audio_rd32(se13, 0xe00U));
++		}
++	}
++}
++
++static void
++ast_audio_probe_spmi(void)
++{
++	vm_offset_t core = ast_audio_map(AST_SPMI_CORE_PA, 0x4000);
++	vm_offset_t cnfg = ast_audio_map(AST_SPMI_CNFG_PA, AST_SPMI_MAX_APIDS * 4);
++	if (!core || !cnfg) {
++		printf("SWEET AUDIO-AST: SPMI v7 map failed\n");
++		return;
++	}
++	uint32_t ver = ast_audio_rd32(core, 0x00U);
++	printf("SWEET AUDIO-AST: SPMI Arbiter ver=0x%08x\n", ver);
++
++	uint16_t sid_count[16] = { 0 };
++	uint16_t sid_sample[16][16];
++	uint8_t  sid_owner[16][16];
++	uint8_t  sid_logged[16] = { 0 };
++
++	for (uint32_t i = 0; i < AST_SPMI_MAX_APIDS; i++) {
++		uint32_t reg = ast_audio_rd32(core, AST_SPMI_APID_MAP_OFF + 4U * i);
++		uint32_t owner = ast_audio_rd32(cnfg, 4U * i) & 0xfU;
++		uint32_t sid = (reg >> 16) & 0xfU;
++		uint32_t ppid = (reg >> 8) & 0xfffU;
++		if (reg == 0 || ppid == 0) {
++			continue;
++		}
++		sid_count[sid]++;
++		/* Prioritize APSS-owned or common PMIC/battery/ADC ranges (0x00..0x3f), keep up to 16 samples */
++		if (sid_logged[sid] < 16 && (owner == 0 || (ppid & 0xffU) <= 0x4fU)) {
++			sid_sample[sid][sid_logged[sid]] = (uint16_t)ppid;
++			sid_owner[sid][sid_logged[sid]] = (uint8_t)owner;
++			sid_logged[sid]++;
++		}
++	}
++
++	for (unsigned sid = 0; sid < 16; sid++) {
++		if (sid_count[sid] == 0) {
++			continue;
++		}
++		printf("SWEET AUDIO-AST: SPMI sid=0x%x apids=%u sample:", sid, sid_count[sid]);
++		for (unsigned k = 0; k < sid_logged[sid]; k++) {
++			printf(" %03x(o%u)", sid_sample[sid][k], sid_owner[sid][k]);
++		}
++		printf("\n");
++	}
++}
++
+ void
+ sweet_audio_asteroids_probe(void)
+ {
+@@ -93,13 +249,21 @@ sweet_audio_asteroids_probe(void)
+ 		return;
+ 	}
+ 
+-	printf("SWEET AUDIO-AST: ADSP + TFA98xx Phase 1 probe (mode=%d)\n", mode);
++	printf("SWEET AUDIO-AST: ADSP + TFA98xx + PMIC Phase 2 probe (mode=%d)\n", mode);
+ 
+ 	uint64_t pas_val = 0;
+ 	uint64_t pas_rc = ast_audio_pas_supported(AST_PAS_ID_ADSP, &pas_val);
+ 	printf("SWEET AUDIO-AST: SCM PAS_IS_SUPPORTED(ADSP=%llu) -> status=%#llx supported=%llu\n",
+ 	    (unsigned long long)AST_PAS_ID_ADSP, (unsigned long long)pas_rc, (unsigned long long)pas_val);
+ 
++	pas_val = 0;
++	pas_rc = ast_audio_pas_supported(AST_PAS_ID_ADSP_DTB, &pas_val);
++	printf("SWEET AUDIO-AST: SCM PAS_IS_SUPPORTED(ADSP_DTB=%llu) -> status=%#llx supported=%llu\n",
++	    (unsigned long long)AST_PAS_ID_ADSP_DTB, (unsigned long long)pas_rc, (unsigned long long)pas_val);
++
++	ast_audio_probe_smem();
+ 	ast_audio_probe_gpio("tfa98xx@34 rst", AST_TFA0_RST_GPIO);
+ 	ast_audio_probe_gpio("tfa98xx@35 rst", AST_TFA1_RST_GPIO);
++	ast_audio_probe_se13(mode);
++	ast_audio_probe_spmi();
+ }

@@ -1,0 +1,165 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@ bsd/dev/sweet_a810_cp.c			standard
+ bsd/dev/sweet_a810_msm.c		standard
+ bsd/dev/sweet_wifi_asteroids.c		standard
+ bsd/dev/sweet_audio_asteroids.c		standard
++bsd/dev/sweet_usb_asteroids.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_reboot.c			standard
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index bdc3960..66d95a1 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -72,6 +72,7 @@ extern void sweet_reboot_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_touch_asteroids_init(void);
+ extern void sweet_a810_probe(void);
++extern void sweet_usb_asteroids_probe(void);
+ extern void sweet_wifi_asteroids_probe(void);
+ extern void sweet_audio_asteroids_probe(void);
+ extern void sweet_reboot_asteroids_init(void);
+@@ -1314,7 +1315,8 @@ sweet_ufs_init(void)
+ 		sweet_reboot_asteroids_init();
+ 		/* Adreno 810 bring-up stages (sweet_a810.c, boot-arg sweeta810=N, off by default) */
+ 		sweet_a810_probe();
+-		/* WCN6750/WPSS Wi-Fi & ADSP/TFA98xx Audio Phase 1 probes (opt-in boot-args) */
++		/* USB DWC3, WCN6750/WPSS Wi-Fi & ADSP/TFA98xx/PMIC probes (opt-in boot-args) */
++		sweet_usb_asteroids_probe();
+ 		sweet_wifi_asteroids_probe();
+ 		sweet_audio_asteroids_probe();
+ 		/* EPSS CPU frequency (sweet_cpufreq.c) */
+diff --git a/bsd/dev/sweet_usb_asteroids.c b/bsd/dev/sweet_usb_asteroids.c
+new file mode 100644
+index 0000000..56c7578
+--- /dev/null
++++ b/bsd/dev/sweet_usb_asteroids.c
+@@ -0,0 +1,126 @@
++/*
++ * Nothing Phone (3a) "asteroids" (SM7635 volcano): USB DWC3 + eUSB2 Phase 1 read-only probe.
++ * Boot-arg: sweetusb_ast=1 (off by default).
++ *
++ * Hardware map from live DT + gcc-volcano.c:
++ *   - GCC base:               0x00100000
++ *   - gcc_usb30_prim_gdsc:    GCC + 0x39004 (bit 31 = PWR_ON)
++ *   - gcc_usb30_prim_master:  GCC + 0x39018 (bit 31 = CLK_OFF)
++ *   - gcc_usb30_prim_sleep:   GCC + 0x39024
++ *   - gcc_usb30_prim_utmi:    GCC + 0x39028
++ *   - gcc_cfg_noc_usb3_axi:   GCC + 0x3908c
++ *   - gcc_aggre_usb3_axi:     GCC + 0x39090
++ *   - DWC3 core:              0x0a600000 + 0xd800
++ *   - QSCRATCH wrapper:       0x0a6f8800 + 0x100
++ *   - eUSB2 PHY:              0x088e3000 + 0x154
++ */
++#include <stdint.h>
++#include <stdbool.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++#include <mach/vm_types.h>
++#include "sweet_board.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void sweet_usb_asteroids_probe(void);
++
++#define AST_GCC_PA              0x00100000ULL
++#define AST_GCC_SIZE            0x00090000ULL
++#define AST_USB30_GDSCR         0x39004U
++#define AST_CBCR_CLK_OFF        (1u << 31)
++
++#define AST_DWC3_PA             0x0a600000ULL
++#define AST_DWC3_SIZE           0x0000d800ULL
++#define AST_QSCRATCH_PA         0x0a6f8800ULL
++#define AST_EUSB2_PA            0x088e3000ULL
++
++static const struct {
++	const char *name;
++	uint32_t off;
++} ast_usb_cbcr[] = {
++	{ "master",      0x39018U },
++	{ "sleep",       0x39024U },
++	{ "mock_utmi",   0x39028U },
++	{ "cfg_noc_axi", 0x3908cU },
++	{ "aggre_axi",   0x39090U },
++};
++
++#ifndef PAGE_SIZE
++#define PAGE_SIZE               0x4000ULL
++#define PAGE_MASK               (PAGE_SIZE - 1ULL)
++#endif
++
++static inline vm_offset_t
++ast_usb_map(uint64_t pa, vm_size_t sz)
++{
++	uint64_t off = pa & PAGE_MASK;
++	vm_size_t map_sz = (vm_size_t)((off + (uint64_t)sz + PAGE_MASK) & ~PAGE_MASK);
++	vm_offset_t va = ml_io_map((vm_offset_t)(pa & ~PAGE_MASK), map_sz);
++	return va ? (va + (vm_offset_t)off) : 0;
++}
++
++static inline uint32_t
++ast_usb_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(const volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++void
++sweet_usb_asteroids_probe(void)
++{
++	int mode = 0;
++	if (!sweet_board_asteroids()) {
++		return;
++	}
++	PE_parse_boot_argn("sweetusb_ast", &mode, sizeof(mode));
++	if (mode <= 0) {
++		return;
++	}
++
++	vm_offset_t gcc = ast_usb_map(AST_GCC_PA, AST_GCC_SIZE);
++	if (!gcc) {
++		printf("SWEET USB-AST: GCC map failed\n");
++		return;
++	}
++
++	uint32_t gdscr = ast_usb_rd(gcc, AST_USB30_GDSCR);
++	printf("SWEET USB-AST: usb30_prim_gdsc 0x%08x (%s)\n",
++	    gdscr, (gdscr & (1u << 31)) ? "on" : "off");
++
++	uint32_t cbcr[sizeof(ast_usb_cbcr) / sizeof(ast_usb_cbcr[0])];
++	for (unsigned i = 0; i < sizeof(ast_usb_cbcr) / sizeof(ast_usb_cbcr[0]); i++) {
++		cbcr[i] = ast_usb_rd(gcc, ast_usb_cbcr[i].off);
++		printf("SWEET USB-AST: clk %-12s CBCR 0x%08x (%s)\n",
++		    ast_usb_cbcr[i].name, cbcr[i], (cbcr[i] & AST_CBCR_CLK_OFF) ? "off" : "on");
++	}
++
++	if (!(gdscr & (1u << 31)) || (cbcr[0] & AST_CBCR_CLK_OFF) || (cbcr[3] & AST_CBCR_CLK_OFF)) {
++		printf("SWEET USB-AST: controller gated; DWC3 registers skipped\n");
++		return;
++	}
++
++	vm_offset_t dwc = ast_usb_map(AST_DWC3_PA, AST_DWC3_SIZE);
++	if (dwc) {
++		printf("SWEET USB-AST: DWC3 GSNPSID=0x%08x GCTL=0x%08x DCTL=0x%08x DSTS=0x%08x DEVTEN=0x%08x\n",
++		    ast_usb_rd(dwc, 0xc120U), ast_usb_rd(dwc, 0xc110U),
++		    ast_usb_rd(dwc, 0xc704U), ast_usb_rd(dwc, 0xc70cU), ast_usb_rd(dwc, 0xc708U));
++		printf("SWEET USB-AST: GHWPARAMS0=0x%08x GHWPARAMS1=0x%08x GHWPARAMS3=0x%08x\n",
++		    ast_usb_rd(dwc, 0xc140U), ast_usb_rd(dwc, 0xc144U), ast_usb_rd(dwc, 0xc14cU));
++	}
++
++	vm_offset_t qs = ast_usb_map(AST_QSCRATCH_PA, 0x100);
++	if (qs) {
++		printf("SWEET USB-AST: QSCRATCH GENERAL=0x%08x HS_PHY=0x%08x SS_PHY=0x%08x\n",
++		    ast_usb_rd(qs, 0x08U), ast_usb_rd(qs, 0x10U), ast_usb_rd(qs, 0x30U));
++	}
++
++	if (mode >= 2) {
++		vm_offset_t phy = ast_usb_map(AST_EUSB2_PA, 0x200);
++		if (phy) {
++			printf("SWEET USB-AST: eUSB2_PHY+0x00=0x%08x +0x04=0x%08x\n",
++			    ast_usb_rd(phy, 0x00U), ast_usb_rd(phy, 0x04U));
++		}
++	}
++}
