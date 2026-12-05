@@ -1,5 +1,12 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## Active handoff — 2026-12-06, Nothing Phone (3a) Round-3
+- Antigravity conversation `25295f5b-a402-4bf4-801d-72a6bf0d7f07` stopped with `INSUFFICIENT_G1_CREDITS_BALANCE`. Phone last observed in OrangeFox ADB recovery; no new boot/flash was attempted here. Keep iOS `userdata` intact; never boot Android while it contains iOS.
+- Round-2 CI `47546091901` kernel booted from `asteroids/out/ios26-ast-r2-boot.img`. Its log `research/logs/boot_r2_120hz.txt` confirms the USB/WPSS/ADSP/SPMI **read-only probes**, GPU hardware test, six GPU recoveries; it does NOT confirm Wi-Fi, audio, real battery, 120 Hz physical scanout, or stable UI. Pin still reports static 100%.
+- Round-3 WIP worktree `../xnu-patch-work` has uncommitted USB, SMMU and auto-brightness edits. **Do not build that worktree as-is:** its broad 1 GiB SMMU mappings (`i=2..39`) and `sweetpanel=2` default are unverified; `sweet_panel_als_report` has no caller and the `int32` offset addition may overflow. Those changes are NOT in the canonical patch series.
+- `xnu/patches-12377/2049-asteroids-usb-optin.patch` contains only a bounded USB path: on asteroids, keep `sweetusb_ast` read-only probe and enter the existing gadget driver only with explicit `sweetusb>=2`; reject SMMU mapping errors before allocating DMA/publishing `ue0` or writing DWC3, reject DMA allocations outside the current [2, 10) GiB identity map before publishing the interface, and avoid applying the Poco F1 USB2 clock force to the 3a SuperSpeed controller. Host checks in `../xnu-patch-work/tests/test_asteroids_usb_round3.py` went red on the old code, then 4/4 green; patch `git apply --check` and byte-for-byte application onto the reconstructed Round-2 baseline passed. **No XNU compiler/CI or device enumeration test yet; gadget functionality is unproven and a high-RAM allocation will deliberately disable it.**
+- Next: first settle the SMMU mapping scope for the phone's discontiguous high RAM (R2 UFS DMA at `0x8c58c8000`), test fail-closed and build kernel through CI. Then obtain explicit permission before any `fastboot boot` test, and compare one change at a time. The GPU GMEM/sysmem comparison also needs one-variable-at-a-time boot tests, not a promise that recovery means frame completion.
+
 ## Agent handoff / active work (2026-10-15, latest)
 
 ### >>> 2026-10-27: branch `asteroids-ios26` (Nothing Phone (3a), SM7635 under Gunyah), iOS 26 port, NOT built or booted <<<

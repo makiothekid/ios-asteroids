@@ -1,0 +1,181 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 66d95a1..4f86f63 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1317,6 +1317,12 @@ sweet_ufs_init(void)
+ 		sweet_a810_probe();
+ 		/* USB DWC3, WCN6750/WPSS Wi-Fi & ADSP/TFA98xx/PMIC probes (opt-in boot-args) */
+ 		sweet_usb_asteroids_probe();
++		/* The existing DWC3 state probe is read-only. Gadget takeover is separate and opt-in. */
++		int ast_usb_mode = 0;
++		(void)PE_parse_boot_argn("sweetusb", &ast_usb_mode, sizeof(ast_usb_mode));
++		if (ast_usb_mode >= 2) {
++			sweet_usb_probe();
++		}
+ 		sweet_wifi_asteroids_probe();
+ 		sweet_audio_asteroids_probe();
+ 		/* EPSS CPU frequency (sweet_cpufreq.c) */
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 3cb72e3..a0ca7a6 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -75,6 +75,29 @@ static const struct {
+ #define QUSB2_PA                0x088e2000
+ #define QUSB2_SIZE              0x00000400
+ 
++#define AST_USB30_PRIM_GDSCR    0x39004         /* SM7635 volcano: usb30_prim_gdsc */
++#define AST_USB_SID             0x40u           /* live DT dwc3@a600000: iommus = <&apps_smmu 0x40 0> */
++
++static const struct {
++	const char *name;
++	uint32_t    off;
++} ast_usb_cbcr[] = {
++	{ "master",      0x39018 },
++	{ "sleep",       0x39024 },
++	{ "mock_utmi",   0x39028 },
++	{ "cfg-noc-axi", 0x3908c },
++	{ "aggre-axi",   0x39090 },
++};
++
++static inline vm_offset_t
++usb_map_pa(uint64_t pa, vm_size_t sz)
++{
++	uint64_t off = pa & PAGE_MASK;
++	vm_size_t map_sz = (vm_size_t)((off + (uint64_t)sz + PAGE_MASK) & ~PAGE_MASK);
++	vm_offset_t va = ml_io_map((vm_offset_t)(pa & ~PAGE_MASK), map_sz);
++	return va ? (va + (vm_offset_t)off) : 0;
++}
++
+ static uint32_t
+ usb_rd(vm_offset_t base, uint32_t off)
+ {
+@@ -89,6 +112,7 @@ sweet_usb_probe(void)
+ 	int enabled = 1;
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
++	bool ast = sweet_board_asteroids();
+ 
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
+@@ -100,15 +124,27 @@ sweet_usb_probe(void)
+ 		printf("SWEET USB: GCC map failed\n");
+ 		return;
+ 	}
+-	gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
+-	printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
+-	for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
+-		cbcr[i] = usb_rd(gcc, usb_cbcr[i].off);
+-		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
+-		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
++	if (ast) {
++		uint32_t acbcr[sizeof(ast_usb_cbcr) / sizeof(ast_usb_cbcr[0])];
++		gdscr = usb_rd(gcc, AST_USB30_PRIM_GDSCR);
++		printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
++		for (unsigned i = 0; i < sizeof(ast_usb_cbcr) / sizeof(ast_usb_cbcr[0]); i++) {
++			acbcr[i] = usb_rd(gcc, ast_usb_cbcr[i].off);
++			printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", ast_usb_cbcr[i].name, acbcr[i],
++			    (acbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
++		}
++		clocks_on = (gdscr & (1u << 31)) && !(acbcr[0] & CBCR_CLK_OFF) && !(acbcr[3] & CBCR_CLK_OFF);
++	} else {
++		gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
++		printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
++		for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
++			cbcr[i] = usb_rd(gcc, usb_cbcr[i].off);
++			printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
++			    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
++		}
++		/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
++		clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
+ 	}
+-	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+-	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
+ 	if (!clocks_on) {
+ 		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
+ 		return;
+@@ -129,6 +165,9 @@ sweet_usb_probe(void)
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
+ 	}
++	if (ast) {
++		return;
++	}
+ 	if (cbcr[5] & CBCR_CLK_OFF) {
+ 		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+ 		return;
+@@ -693,7 +732,7 @@ ud_if_detach(ifnet_t ifp __unused)
+ static void
+ ud_net_start(void)
+ {
+-	int net = sweet_board_beryllium() ? 1 : 0;
++	int net = (sweet_board_beryllium() || sweet_board_asteroids()) ? 1 : 0;
+ 	int route = 0;
+ 
+ 	PE_parse_boot_argn("sweetnet", &net, sizeof(net));
+@@ -1168,6 +1207,15 @@ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+ 	thread_t thread;
++	/* Never publish a network interface or start DWC3 DMA without its stream map. */
++	if (sweet_board_beryllium() || sweet_board_asteroids()) {
++		unsigned sid = sweet_board_asteroids() ? AST_USB_SID : 0x740u;
++		int se = sweet_smmu_map_sid(sid);
++		printf("SWEET USB: apps_smmu sid 0x%x -> %d\n", sid, se);
++		if (se != 0) {
++			return;
++		}
++	}
+ 
+ 	ud.dwc = dwc;
+ 	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+@@ -1180,6 +1228,13 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
++	/* The shared SMMU bank currently maps only [2, 10) GiB. The phone can
++	 * allocate DMA above this window; a successful SID map alone is not enough. */
++	if ((sweet_board_beryllium() || sweet_board_asteroids()) &&
++	    (ud.dma_pa < 0x80000000ull || ud.dma_pa + UD_SIZE > 0x280000000ull)) {
++		printf("SWEET USB: DMA 0x%llx outside SMMU identity map; gadget disabled\n", ud.dma_pa);
++		return;
++	}
+ 	ud_if_create();
+ 	ud_net_start();
+ 
+@@ -1190,7 +1245,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	 * does for "qcom,select-utmi-as-pipe-clk" (QSCRATCH_GENERAL_CFG).
+ 	 */
+ 	if (sweet_board_beryllium()) {
+-		vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
++		vm_offset_t qs = usb_map_pa(QSCRATCH_PA, 0x100);
+ 		if (qs != 0) {
+ 			volatile uint32_t *cfg = (volatile uint32_t *)(qs + 0x08);
+ 			uint32_t before = *cfg;
+@@ -1224,7 +1279,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	 * Boot-arg sweetusbreset=1 forces the reset, 0 skips it on any board.
+ 	 */
+ 	uint32_t gctl_abl = dwc_rd(GCTL);
+-	int do_reset = sweet_board_beryllium() ? 0 : 1;
++	int do_reset = (sweet_board_beryllium() || sweet_board_asteroids()) ? 0 : 1;
+ 	PE_parse_boot_argn("sweetusbreset", &do_reset, sizeof(do_reset));
+ 	if (fix & 2) {
+ 		do_reset = 1;
+@@ -1283,9 +1338,6 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		dwc_wr(0xc11c, guctl1 | (1u << 26));
+ 		printf("SWEET USB: GUCTL1 0x%08x -> 0x%08x (force 2.0 clock for 3.0 logic)\n",
+ 		    guctl1, dwc_rd(0xc11c));
+-		/* apps_smmu stream 0x740: the first DMA would fault and reset the SoC */
+-		int se = sweet_smmu_map_sid(0x740);
+-		printf("SWEET USB: apps_smmu sid 0x740 -> %d\n", se);
+ 	}
+ 
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+@@ -1322,7 +1374,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	dwc_wr(DALEPENA, 0x3);
+ 	ud_start_setup();
+ 
+-	vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
++	vm_offset_t qs = usb_map_pa(QSCRATCH_PA, 0x100);
+ 	if (qs != 0) {
+ 		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
+ 		printf("SWEET USB: QSCRATCH HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x GENERAL_CFG 0x%08x\n",
