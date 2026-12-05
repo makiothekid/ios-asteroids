@@ -1,0 +1,27 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bcda563..d04637a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -887,6 +887,14 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	fVsyncUS = SWEET_FB_VSYNC_US;
++	/*
++	 * High refresh rate (e.g. sweetfb_hz=120 on Nothing Phone (3a)'s 120 Hz AMOLED):
++	 * pace the CoreAnimation display link at 1e6 / hz microseconds (8333 us for 120 Hz).
++	 */
++	if (hz > 60 && hz <= 240) {
++		fVsyncUS = 1000000u / hz;
++		fFlushTicks = 1;
++	}
+ 	/*
+ 	 * sweetfb_vsync=1: tick vsync at the panel-copy rate instead of 60 Hz.
+ 	 * CoreAnimation renders (in software, on the CPU) once per vsync; at
+@@ -911,6 +919,7 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	setProperty("MaxRefreshRate", (uint64_t)(hz > 60 && hz <= 240 ? hz : 60), 32);
+ 	registerService();
+ 	__atomic_store_n(&sweet_fb_shot_fb, this, __ATOMIC_RELEASE);     /* kern.sweet_fb_shot (patch 0224) */
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u, vsync %u us, copy every %u, scale %u (pad %d,%d), direct %d early %d\n",

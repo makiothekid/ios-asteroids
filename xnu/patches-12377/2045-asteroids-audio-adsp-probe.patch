@@ -1,0 +1,145 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -117,6 +117,7 @@ bsd/dev/sweet_a810_gmu.c		standard
+ bsd/dev/sweet_a810_cp.c			standard
+ bsd/dev/sweet_a810_msm.c		standard
+ bsd/dev/sweet_wifi_asteroids.c		standard
++bsd/dev/sweet_audio_asteroids.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_reboot.c			standard
+diff --git a/bsd/dev/sweet_audio_asteroids.c b/bsd/dev/sweet_audio_asteroids.c
+new file mode 100644
+index 0000000..b244177
+--- /dev/null
++++ b/bsd/dev/sweet_audio_asteroids.c
+@@ -0,0 +1,105 @@
++/*
++ * Nothing Phone (3a) "asteroids" (SM7635 volcano): Phase 1 Audio (ADSP PAS + TFA98xx) bring-up probe.
++ * Boot-arg: sweetaudio_ast=1 (off by default; read-only TrustZone SCM PAS query + TLMM pin survey).
++ *
++ * Hardware map from live DT (/sys/firmware/fdt):
++ *   - adsp_pas:          0x03000000 + 0x10000, adspslpi_mem 0x99300000 + 0x2800000 (40 MiB, PAS ID 1)
++ *   - glink-edge:        remote-pid = 2, label = "adsp" / "lpass", channels = "IPCRTR" / GPR (spf_core, audio-pkt)
++ *   - qupv3_se13_i2c:    0x00898000 + 0x4000
++ *   - tfa98xx@34:        reset-gpio = TLMM 141 (0x8d)
++ *   - tfa98xx@35:        reset-gpio = TLMM 142 (0x8e)
++ *   - TLMM base:         0x0f100000 + gpio * 0x1000
++ */
++#include <stdint.h>
++#include <stdbool.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++#include <mach/vm_types.h>
++#include "sweet_board.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void sweet_audio_asteroids_probe(void);
++
++#define AST_SCM_SMC64_SIP_YIELD 0x42000000U
++#define AST_SCM_SVC_PIL         0x02U
++#define AST_SCM_PAS_IS_SUPP     0x07U
++#define AST_SCM_INTERRUPTED     1ULL
++#define AST_PAS_ID_ADSP         1ULL            /* Qualcomm ADSP / LPASS */
++
++#define AST_TLMM_BASE           0x0f100000ULL
++#define AST_TFA0_RST_GPIO       141U            /* 0x8d: tfa98xx@34 */
++#define AST_TFA1_RST_GPIO       142U            /* 0x8e: tfa98xx@35 */
++
++static void
++ast_audio_smc(uint64_t r[8])
++{
++	register uint64_t x0 __asm__("x0") = r[0];
++	register uint64_t x1 __asm__("x1") = r[1];
++	register uint64_t x2 __asm__("x2") = r[2];
++	register uint64_t x3 __asm__("x3") = r[3];
++	register uint64_t x4 __asm__("x4") = r[4];
++	register uint64_t x5 __asm__("x5") = r[5];
++	register uint64_t x6 __asm__("x6") = r[6];
++	register uint64_t x7 __asm__("x7") = r[7];
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	r[0] = x0; r[1] = x1; r[2] = x2; r[3] = x3; r[4] = x4; r[5] = x5; r[6] = x6; r[7] = x7;
++}
++
++static uint64_t
++ast_audio_pas_supported(uint64_t pas_id, uint64_t *val_out)
++{
++	uint32_t fn = AST_SCM_SMC64_SIP_YIELD | (AST_SCM_SVC_PIL << 8) | AST_SCM_PAS_IS_SUPP;
++	uint64_t r[8] = { fn, 0x1ULL, pas_id, 0, 0, 0, 0, 0 };
++	for (unsigned tries = 0; tries < 1000; tries++) {
++		uint64_t x[8] = { r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7] };
++		ast_audio_smc(x);
++		if (x[0] != AST_SCM_INTERRUPTED) {
++			if (val_out) {
++				*val_out = x[1];
++			}
++			return x[0];
++		}
++		r[0] = AST_SCM_INTERRUPTED;
++		r[6] = x[6];
++	}
++	return (uint64_t)-1;
++}
++
++static void
++ast_audio_probe_gpio(const char *label, uint32_t gpio)
++{
++	vm_offset_t va = ml_io_map((vm_offset_t)(AST_TLMM_BASE + (uint64_t)gpio * 0x1000ULL), 0x1000);
++	if (va == 0) {
++		printf("SWEET AUDIO-AST: %s gpio %u map failed\n", label, gpio);
++		return;
++	}
++	uint32_t cfg = *(const volatile uint32_t *)(va + 0x0);
++	uint32_t io  = *(const volatile uint32_t *)(va + 0x4);
++	printf("SWEET AUDIO-AST: %s gpio=%u cfg=0x%x io=0x%x\n", label, gpio, cfg, io);
++}
++
++void
++sweet_audio_asteroids_probe(void)
++{
++	int mode = 0;
++	if (!sweet_board_asteroids()) {
++		return;
++	}
++	PE_parse_boot_argn("sweetaudio_ast", &mode, sizeof(mode));
++	if (mode <= 0) {
++		return;
++	}
++
++	printf("SWEET AUDIO-AST: ADSP + TFA98xx Phase 1 probe (mode=%d)\n", mode);
++
++	uint64_t pas_val = 0;
++	uint64_t pas_rc = ast_audio_pas_supported(AST_PAS_ID_ADSP, &pas_val);
++	printf("SWEET AUDIO-AST: SCM PAS_IS_SUPPORTED(ADSP=%llu) -> status=%#llx supported=%llu\n",
++	    (unsigned long long)AST_PAS_ID_ADSP, (unsigned long long)pas_rc, (unsigned long long)pas_val);
++
++	ast_audio_probe_gpio("tfa98xx@34 rst", AST_TFA0_RST_GPIO);
++	ast_audio_probe_gpio("tfa98xx@35 rst", AST_TFA1_RST_GPIO);
++}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 0f35d0a..bdc3960 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -72,6 +72,8 @@ extern void sweet_reboot_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_touch_asteroids_init(void);
+ extern void sweet_a810_probe(void);
++extern void sweet_wifi_asteroids_probe(void);
++extern void sweet_audio_asteroids_probe(void);
+ extern void sweet_reboot_asteroids_init(void);
+ extern void beryllium_wlan_init(void);
+ extern void sweet80211_init(void);
+@@ -1312,6 +1314,9 @@ sweet_ufs_init(void)
+ 		sweet_reboot_asteroids_init();
+ 		/* Adreno 810 bring-up stages (sweet_a810.c, boot-arg sweeta810=N, off by default) */
+ 		sweet_a810_probe();
++		/* WCN6750/WPSS Wi-Fi & ADSP/TFA98xx Audio Phase 1 probes (opt-in boot-args) */
++		sweet_wifi_asteroids_probe();
++		sweet_audio_asteroids_probe();
+ 		/* EPSS CPU frequency (sweet_cpufreq.c) */
+ 		sweet_cpufreq_max();
+ 		printf("SWEET UFS: Nothing Phone (3a): no SM7150/SDM845 drivers (USB, charger, GPU, Wi-Fi)\n");
