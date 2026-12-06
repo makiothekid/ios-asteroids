@@ -1,0 +1,162 @@
+diff --git a/bsd/dev/sweet_adsp_asteroids.c b/bsd/dev/sweet_adsp_asteroids.c
+index fba0711..8580e1a 100644
+--- a/bsd/dev/sweet_adsp_asteroids.c
++++ b/bsd/dev/sweet_adsp_asteroids.c
+@@ -247,6 +247,8 @@ static struct {
+ 	uint64_t als_low, als_high;
+ 	uint16_t qmi_txn;
+ 	uint32_t als_samples, als_reports, als_last_mlux, qrtr_rx_cnt;
++	uint32_t als_last_msg, als_last_len, als_last_w0;
++	uint64_t als_last_lo;
+ 	uint32_t frpc_rx_cnt;
+ 	ast_gpr_rx_fn gpr_rx;
+ 	uint8_t rx_stage[5][AST_RX_BUF_MAX];
+@@ -1153,6 +1155,10 @@ ast_ssc_report(const uint8_t *data, size_t len)
+ 				else if (ef == 3 && ew == 2) { body = eb; body_len = en; }
+ 			}
+ 			if (!body) continue;
++			adsp_st.als_last_msg = (uint32_t)msg;
++			adsp_st.als_last_lo = lo;
++			adsp_st.als_last_len = (uint32_t)body_len;
++			adsp_st.als_last_w0 = body_len >= 4U ? ast_get_le32(body) : (body_len >= 1U ? body[0] : 0U);
+ 			if (lo == SSC_LOOKUP_ID && hi == SSC_LOOKUP_ID && msg == SSC_EVT_LOOKUP) {
+ 				struct ast_pb lr = { body, body + body_len };
+ 				unsigned lf, lw;
+@@ -1762,11 +1768,12 @@ sweet_als_sysctl SYSCTL_HANDLER_ARGS
+ #pragma unused(arg1, arg2)
+ 	char buf[256];
+ 	snprintf(buf, sizeof(buf),
+-	    "en=%d qrtr=%d ssc=%d found=%d stream=%d samples=%u reports=%u mlux=%u frpc_rx=%u",
++	    "en=%d qrtr=%d ssc=%d found=%d stream=%d samples=%u reports=%u mlux=%u frpc_rx=%u last_msg=%u last_len=%u last_w0=%#x last_lo=%#llx",
+ 	    adsp_st.als_en, adsp_st.qrtr_open ? 1 : 0, adsp_st.ssc_up ? 1 : 0,
+ 	    adsp_st.als_found ? 1 : 0, adsp_st.als_streaming ? 1 : 0,
+ 	    adsp_st.als_samples, adsp_st.als_reports, adsp_st.als_last_mlux,
+-	    adsp_st.frpc_rx_cnt);
++	    adsp_st.frpc_rx_cnt, adsp_st.als_last_msg, adsp_st.als_last_len,
++	    adsp_st.als_last_w0, (unsigned long long)adsp_st.als_last_lo);
+ 	return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+ }
+ 
+diff --git a/bsd/dev/sweet_wifi_asteroids.c b/bsd/dev/sweet_wifi_asteroids.c
+index 3d15c31..638ff79 100644
+--- a/bsd/dev/sweet_wifi_asteroids.c
++++ b/bsd/dev/sweet_wifi_asteroids.c
+@@ -338,26 +338,9 @@ w_aop_send(const char *msg)
+ static bool
+ w_smem_find_part(void)
+ {
+-	uint32_t magic = w_rd32(wifi_st.smem, (uint32_t)AST_SMEM_TOC_OFF);
+-	uint32_t n = w_rd32(wifi_st.smem, (uint32_t)AST_SMEM_TOC_OFF + 8U);
+-	if (magic != AST_SMEM_TOC_MAGIC || n > 32U) return false;
+-	for (uint32_t i = 0; i < n; i++) {
+-		uint32_t e = (uint32_t)AST_SMEM_TOC_OFF + 32U + i * 48U;
+-		uint32_t off = w_rd32(wifi_st.smem, e + 0U);
+-		uint32_t sz = w_rd32(wifi_st.smem, e + 4U);
+-		uint32_t hosts = w_rd32(wifi_st.smem, e + 12U);
+-		uint16_t h0 = (uint16_t)(hosts & 0xffffU), h1 = (uint16_t)(hosts >> 16);
+-		uint32_t cl = w_rd32(wifi_st.smem, e + 16U);
+-		if ((h0 == AST_HOST_APPS && h1 == AST_HOST_WPSS) || (h0 == AST_HOST_WPSS && h1 == AST_HOST_APPS)) {
+-			if (off + sz <= AST_SMEM_SIZE && sz >= 0x4000U) {
+-				wifi_st.part_off = off;
+-				wifi_st.part_size = sz;
+-				wifi_st.cacheline = cl ? cl : 64U;
+-				return true;
+-			}
+-		}
+-	}
+-	return false;
++	return ast_audio_find_partition((const volatile uint8_t *)wifi_st.smem,
++	    (uint32_t)AST_SMEM_SIZE, AST_HOST_WPSS,
++	    &wifi_st.part_off, &wifi_st.part_size, &wifi_st.cacheline);
+ }
+ 
+ static bool
+@@ -365,8 +348,8 @@ w_smem_find_item(uint16_t item_id, uint32_t *off_out, uint32_t *sz_out)
+ {
+ 	uint32_t p = wifi_st.part_off;
+ 	if (!p || w_rd32(wifi_st.smem, p) != AST_SMEM_PART_MAGIC) return false;
+-	uint32_t free_unc = w_rd32(wifi_st.smem, p + 16U);
+-	uint32_t free_cac = w_rd32(wifi_st.smem, p + 20U);
++	uint32_t free_unc = w_rd32(wifi_st.smem, p + 12U);
++	uint32_t free_cac = w_rd32(wifi_st.smem, p + 16U);
+ 	/* Uncached side (from +32 upward) */
+ 	uint32_t cur = 32U;
+ 	for (unsigned k = 0; k < 256 && cur + 16U <= free_unc && cur + 16U <= wifi_st.part_size; k++) {
+@@ -414,8 +397,8 @@ w_smem_ensure_item(uint16_t item_id, uint32_t req_sz, uint32_t *off_out, uint32_
+ 	bool ok = w_smem_find_item(item_id, off_out, sz_out);
+ 	if (!ok) {
+ 		uint32_t p = wifi_st.part_off;
+-		uint32_t free_unc = w_rd32(wifi_st.smem, p + 16U);
+-		uint32_t free_cac = w_rd32(wifi_st.smem, p + 20U);
++		uint32_t free_unc = w_rd32(wifi_st.smem, p + 12U);
++		uint32_t free_cac = w_rd32(wifi_st.smem, p + 16U);
+ 		uint32_t aligned = (req_sz + 7U) & ~7U;
+ 		uint32_t pad = aligned - req_sz;
+ 		if (free_unc + 16U + aligned <= free_cac) {
+@@ -424,7 +407,7 @@ w_smem_ensure_item(uint16_t item_id, uint32_t req_sz, uint32_t *off_out, uint32_
+ 			w_wr32(wifi_st.smem, p + free_unc + 8U, pad);
+ 			w_wr32(wifi_st.smem, p + free_unc + 12U, 0U);
+ 			for (uint32_t z = 0; z < aligned; z += 4) w_wr32(wifi_st.smem, p + free_unc + 16U + z, 0U);
+-			w_wr32(wifi_st.smem, p + 16U, free_unc + 16U + aligned);
++			w_wr32(wifi_st.smem, p + 12U, free_unc + 16U + aligned);
+ 			if (off_out) *off_out = p + free_unc + 16U;
+ 			if (sz_out) *sz_out = req_sz;
+ 			ok = true;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 51314e1..5114664 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -310,7 +310,7 @@ public:
+ 	IOMemoryMap  *fBufMap[3];
+ 	IOBufferMemoryDescriptor *fBufMem[3];
+ 	uint32_t      fIntfFlushMask;
+-	uint32_t      fFlipChecks, fFlipUnderruns;
++	uint32_t      fFlipChecks, fFlipUnderruns, fFlipFail;
+ 	void          mdpProbe(void);
+ 	bool          flipSetup(void);
+ 	void          scanTo(uint32_t idx);
+@@ -857,7 +857,9 @@ AppleCLCD::start(IOService *provider)
+ 		PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
+ 		if (flip > 0) {
+ 			mdpProbe();
+-			if (fPipe >= 0 && !flipSetup()) {
++			if (fPipe < 0) {
++				fFlipFail = 1;
++			} else if (!flipSetup()) {
+ 				IOLog("SWEET FB: asteroids flip setup failed; drawing into the boot framebuffer\n");
+ 			}
+ 		}
+@@ -1335,7 +1337,7 @@ AppleCLCD::statsTick(uint64_t now)
+ 	    "swapsync=%d swap_waits=%llu swap_wait_us=%u.%02u swap_wait_timeouts=%llu replace_waits=%llu replace_timeouts=%llu "
+ 	    "gpu_holds=%llu gpu_hold_timeouts=%llu empty_swaps=%llu empty_kept=%llu "
+ 	    "scancopy=%d scan_copies=%llu scan_copy_us=%u.%02u scan_copy_us_max=%llu scan_gpu=%d scan_gpu_copies=%llu scan_gpu_fallbacks=%llu "
+-	    "scan_gpu_submit_fails=%llu scan_gpu_late=%llu scan_gpu_wait_us_max=%llu\n",
++	    "scan_gpu_submit_fails=%llu scan_gpu_late=%llu scan_gpu_wait_us_max=%llu mdp_pipe=%d flip_err=%u underruns=%u\n",
+ 	    mode, hz, fFlushTicks, fHw ? 1 : 0, fFlip ? 1 : 0, smmu, fZcCleanMode == 0 ? "never" : (fZcCleanMode == 1 ? "always" : (fZcCleanMode == 2 ? "auto" : "tracked")),
+ 	    sweet_abs_us(now) / 1000000, winUS / 1000,
+ 	    swaps, SW_F2(PER_S(dSwaps)), coalesced, SW_F2(PER_S(dCoal)),
+@@ -1347,7 +1349,8 @@ AppleCLCD::statsTick(uint64_t now)
+ 	    c.gpuHolds, c.gpuHoldTimeouts, c.emptySwaps, c.emptyKept,
+ 	    fScanCopy && !fScanFailed ? 1 : 0, c.scanCopies, SW_F2(scAvg), sweet_abs_us(c.scanCopyMaxAbs),
+ 	    fScanGpu && !fScanGpuOff ? (fScanGpuRest ? 2 : 1) : 0, c.scanGpuCopies, c.scanGpuFallbacks,
+-	    c.scanGpuSubmitFails, c.scanGpuLate, sweet_abs_us(c.scanGpuWaitMaxAbs));
++	    c.scanGpuSubmitFails, c.scanGpuLate, sweet_abs_us(c.scanGpuWaitMaxAbs),
++	    fPipe, fFlipFail, fFlipUnderruns);
+ 	#undef PER_S
+ 	sweet_fb_stats_publish(line);
+ 	if (fStLogSecs != 0 && (fStLogT == 0 || sweet_abs_us(now - fStLogT) >= (uint64_t)fStLogSecs * 1000000)) {
+@@ -1867,12 +1870,14 @@ AppleCLCD::flipSetup(void)
+ 			    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+ 			    (mach_vm_size_t)bytes, 0x00000000fffff000ULL);
+ 			if (fBufMem[i] == NULL) {
++				fFlipFail = 10 + i;
+ 				return false;
+ 			}
+ 			fBufPA[i] = fBufMem[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+ 			fBufVA[i] = (uintptr_t)fBufMem[i]->getBytesNoCopy();
+ 			if (fBufVA[i] == 0 || fBufPA[i] == 0 || fBufPA[i] + bytes > 0x100000000ULL) {
+ 				OSSafeReleaseNULL(fBufMem[i]);
++				fFlipFail = 20 + i;
+ 				return false;
+ 			}
+ 		} else {
