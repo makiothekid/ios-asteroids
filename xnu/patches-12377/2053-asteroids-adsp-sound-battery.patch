@@ -11,10 +11,10 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/sweet_reboot.c			standard
 diff --git a/bsd/dev/sweet_adsp_asteroids.c b/bsd/dev/sweet_adsp_asteroids.c
 new file mode 100644
-index 0000000..a47fd87
+index 0000000..c64fbef
 --- /dev/null
 +++ b/bsd/dev/sweet_adsp_asteroids.c
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,958 @@
 +/*
 + * Nothing Phone (3a) "asteroids" (SM7635 volcano): ADSP bring-up + PMIC GLINK Battery + SSC ALS + Audio probe.
 + * Boot-arg: sweetadsp=1 (off by default). Firmware path: /private/var/db/fw/adsp/ (or /fw/adsp/).
@@ -335,33 +335,64 @@ index 0000000..a47fd87
 +	return false;
 +}
 +
++static uint16_t
++ast_db16(vm_offset_t db, uint32_t off)
++{
++	return (uint16_t)(rd32(db, off & ~3U) >> (8U * (off & 3U)));
++}
++
 +static uint32_t
-+ast_cmddb_addr(const char *name)
++ast_cmddb_arc(const char *name, uint32_t target_vlvl, uint32_t *hlvl_out)
 +{
 +	vm_offset_t db = ml_io_map((vm_offset_t)AST_CMDDB_PA, (vm_size_t)AST_CMDDB_SIZE);
-+	if (!db || rd32(db, 4) != 0x0c0330dbU) {
++	if (!db || rd32(db, 4U) != 0x0c0330dbU) {
 +		return 0;
 +	}
-+	uint64_t key = 0;
++	uint32_t key0 = 0, key1 = 0;
 +	for (unsigned i = 0; i < 8 && name[i]; i++) {
-+		key |= (uint64_t)(uint8_t)name[i] << (i * 8U);
++		if (i < 4) key0 |= (uint32_t)(uint8_t)name[i] << (i * 8U);
++		else key1 |= (uint32_t)(uint8_t)name[i] << ((i - 4U) * 8U);
 +	}
 +	for (unsigned s = 0; s < 8; s++) {
 +		uint32_t h = 8U + s * 16U;
-+		uint16_t slv = (uint16_t)rd32(db, h);
-+		uint16_t cnt = (uint16_t)(rd32(db, h + 4) >> 16);
-+		uint32_t off = rd32(db, h + 12);
++		uint16_t slv = ast_db16(db, h);
++		uint16_t hdr_off = ast_db16(db, h + 2U);
++		uint16_t data_off = ast_db16(db, h + 4U);
++		uint16_t cnt = ast_db16(db, h + 6U);
 +		if (!slv) {
 +			break;
 +		}
++		uint32_t entries = 144U + hdr_off;
++		if (entries + (uint32_t)cnt * 24U > AST_CMDDB_SIZE) {
++			continue;
++		}
 +		for (unsigned i = 0; i < cnt; i++) {
-+			uint32_t e = 0x88U + off + i * 24U;
-+			if (e + 24U > AST_CMDDB_SIZE) {
-+				break;
-+			}
-+			uint64_t ek = (uint64_t)rd32(db, e) | ((uint64_t)rd32(db, e + 4) << 32);
-+			if (ek == key) {
-+				return rd32(db, e + 16);
++			uint32_t e = entries + i * 24U;
++			if (rd32(db, e) == key0 && rd32(db, e + 4U) == key1) {
++				uint32_t addr = rd32(db, e + 16U);
++				uint16_t aux_len = ast_db16(db, e + 20U);
++				uint16_t aux_off = ast_db16(db, e + 22U);
++				uint32_t aux = 144U + (uint32_t)data_off + aux_off;
++				uint32_t hlvl = 0;
++				if (aux + aux_len <= AST_CMDDB_SIZE && aux_len >= 2U) {
++					unsigned n = aux_len / 2U;
++					if (n > 16U) n = 16U;
++					unsigned chosen = n - 1U;
++					for (unsigned k = 0; k < n; k++) {
++						uint16_t vl = ast_db16(db, aux + 2U * k);
++						if (k > 0 && vl == 0) {
++							chosen = k - 1U;
++							break;
++						}
++						if (vl >= target_vlvl) {
++							chosen = k;
++							break;
++						}
++					}
++					hlvl = chosen;
++				}
++				*hlvl_out = hlvl;
++				return addr;
 +			}
 +		}
 +	}
@@ -369,9 +400,10 @@ index 0000000..a47fd87
 +}
 +
 +static bool
-+ast_rpmh_vote(const char *name, uint32_t val)
++ast_rpmh_vote(const char *name, uint32_t vlvl)
 +{
-+	uint32_t addr = ast_cmddb_addr(name);
++	uint32_t hlvl = 0;
++	uint32_t addr = ast_cmddb_arc(name, vlvl, &hlvl);
 +	if (!addr) {
 +		printf("SWEET ADSP: cmd-db missing %s\n", name);
 +		return false;
@@ -382,30 +414,44 @@ index 0000000..a47fd87
 +	}
 +	for (unsigned t = 0; t < 3; t++) {
 +		uint32_t base = 0xd00U + t * 0x2a0U;
-+		if (rd32(rsc, base + 0x28) != 0 && rd32(rsc, base + 0x24) == 0 && rd32(rsc, base + 0x2c) == 0) {
++		if (rd32(rsc, base + 0x28U) != 0 && rd32(rsc, base + 0x24U) == 0 &&
++		    rd32(rsc, base + 0x2cU) == 0 && rd32(rsc, base + 0x20U) == 0 &&
++		    !(rd32(rsc, 0xd04U) & (1U << t))) {
 +			uint32_t bit = 1U << t;
-+			wr32(rsc, 0xd00U, rd32(rsc, 0xd00U) & ~bit);
-+			wr32(rsc, base + 0x34, 8U | (1U << 8) | (1U << 16));
-+			wr32(rsc, base + 0x38, addr);
-+			wr32(rsc, base + 0x3c, val);
-+			wr32(rsc, base + 0x20, 1U);
-+			wr32(rsc, base + 0x2c, 1U);
-+			wr32(rsc, base + 0x24, (1U << 16));
-+			wr32(rsc, base + 0x24, (1U << 16) | (1U << 24));
-+			for (unsigned us = 0; us < 50000; us++) {
-+				uint32_t st = rd32(rsc, base + 0x40);
-+				if (rd32(rsc, base + 0x28) != 0 && (st & ((1U << 8) | (1U << 16))) == ((1U << 8) | (1U << 16))) {
-+					wr32(rsc, base + 0x24, 0);
-+					wr32(rsc, base + 0x2c, 0);
-+					wr32(rsc, base + 0x20, 0);
-+					wr32(rsc, 0xd08U, bit);
-+					return true;
++			uint32_t irq_en = rd32(rsc, 0xd00U);
++			wr32(rsc, 0xd00U, irq_en & ~bit);
++			wr32(rsc, base + 0x34U, 8U | (1U << 8) | (1U << 16));
++			wr32(rsc, base + 0x38U, addr);
++			wr32(rsc, base + 0x3cU, hlvl);
++			wr32(rsc, base + 0x20U, 1U);
++			wr32(rsc, base + 0x2cU, 1U);
++			wr32(rsc, base + 0x24U, 0);
++			wr32(rsc, base + 0x24U, (1U << 16));
++			wr32(rsc, base + 0x24U, (1U << 16) | (1U << 24));
++			bool done = false;
++			for (unsigned us = 0; us < 100000; us++) {
++				uint32_t st = rd32(rsc, base + 0x40U);
++				if (rd32(rsc, base + 0x28U) != 0 && (st & ((1U << 8) | (1U << 16))) == ((1U << 8) | (1U << 16))) {
++					done = true;
++					break;
 +				}
 +				delay(1);
 +			}
-+			return false;
++			printf("SWEET ADSP: RPMh %s addr=%#x tcs=%u hlvl=%u (vlvl=%u) done=%d\n",
++			    name, addr, t, hlvl, vlvl, done);
++			if (!done) {
++				return false;
++			}
++			wr32(rsc, base + 0x24U, (1U << 16));
++			wr32(rsc, base + 0x24U, 0);
++			wr32(rsc, base + 0x2cU, 0);
++			wr32(rsc, base + 0x20U, 0);
++			wr32(rsc, 0xd08U, bit);
++			wr32(rsc, 0xd00U, (rd32(rsc, 0xd00U) & ~bit) | (irq_en & bit));
++			return true;
 +		}
 +	}
++	printf("SWEET ADSP: RPMh %s no free TCS\n", name);
 +	return false;
 +}
 +
@@ -466,7 +512,12 @@ index 0000000..a47fd87
 +		kfree_data(mdt, mdt_sz);
 +		return false;
 +	}
-+	rc = ast_scm(AST_SCM_PAS_MEM_SETUP, 0x3U, pas_id, mem_pa, max_paddr - min_paddr, &val);
++	uint64_t setup_sz = (max_paddr - min_paddr + 0xfffULL) & ~0xfffULL;
++	if (setup_sz > mem_sz) {
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++	rc = ast_scm(AST_SCM_PAS_MEM_SETUP, 0x3U, pas_id, mem_pa, setup_sz, &val);
 +	if (rc != 0 || val != 0) {
 +		printf("SWEET ADSP: PAS_MEM_SETUP(%llu) failed rc=%#llx val=%#llx\n",
 +		    (unsigned long long)pas_id, (unsigned long long)rc, (unsigned long long)val);
@@ -485,7 +536,7 @@ index 0000000..a47fd87
 +			continue;
 +		}
 +		uint64_t dst_off = (uint64_t)ph[3] - min_paddr;
-+		if ((dst_off & 7ULL) || (ph[5] & 7U) || dst_off + ph[5] > mem_sz) {
++		if ((dst_off & 7ULL) || dst_off + ((ph[5] + 7ULL) & ~7ULL) > mem_sz) {
 +			kfree_data(mdt, mdt_sz);
 +			return false;
 +		}
@@ -539,42 +590,58 @@ index 0000000..a47fd87
 +}
 +
 +static bool
-+ast_smp2p_ensure_ours(void)
++ast_smem_ensure_item(uint32_t item_id, uint32_t want_sz, uint32_t *off_out, uint32_t *sz_out)
 +{
 +	uint32_t sz = 0;
-+	if (!ast_smem_find_item(ITEM_SMP2P_OURS, &adsp_st.smp2p_our_off, &sz)) {
-+		if (!adsp_st.hwlock) {
-+			return false;
++	if (ast_smem_find_item(item_id, off_out, &sz)) {
++		if (sz_out) *sz_out = sz;
++		return true;
++	}
++	if (!adsp_st.hwlock) {
++		return false;
++	}
++	uint32_t owner = ~0U;
++	for (unsigned ms = 0; ms < 1000; ms++) {
++		wr32(adsp_st.hwlock, 0U, 1U);
++		owner = rd32(adsp_st.hwlock, 0U);
++		if (owner == 1U) {
++			break;
 +		}
-+		uint32_t owner = ~0U;
-+		for (unsigned ms = 0; ms < 1000; ms++) {
-+			wr32(adsp_st.hwlock, 0U, 1U);
-+			owner = rd32(adsp_st.hwlock, 0U);
-+			if (owner == 1U) {
-+				break;
-+			}
-+			delay(1000);
-+		}
-+		if (owner != 1U) {
-+			return false;
-+		}
-+		uint32_t free_u = rd32(adsp_st.smem, adsp_st.part_off + 12U);
-+		uint32_t free_c = rd32(adsp_st.smem, adsp_st.part_off + 16U);
-+		uint32_t item_sz = ((uint32_t)sizeof(struct ast_smp2p) + 7U) & ~7U;
-+		uint32_t need = 16U + item_sz;
-+		if (free_u < 32U || free_u + need > free_c || free_c > adsp_st.part_size) {
-+			wr32(adsp_st.hwlock, 0U, 0U);
-+			return false;
-+		}
-+		uint32_t at = adsp_st.part_off + free_u;
-+		wr32(adsp_st.smem, at + 0U, AST_SMEM_CANARY | (ITEM_SMP2P_OURS << 16));
-+		wr32(adsp_st.smem, at + 4U, item_sz);
-+		wr32(adsp_st.smem, at + 8U, item_sz - (uint32_t)sizeof(struct ast_smp2p));
-+		wr32(adsp_st.smem, at + 12U, 0U);
-+		__asm__ volatile ("dsb sy" ::: "memory");
-+		wr32(adsp_st.smem, adsp_st.part_off + 12U, free_u + need);
++		delay(1000);
++	}
++	if (owner != 1U) {
++		return false;
++	}
++	uint32_t free_u = rd32(adsp_st.smem, adsp_st.part_off + 12U);
++	uint32_t free_c = rd32(adsp_st.smem, adsp_st.part_off + 16U);
++	uint32_t item_sz = (want_sz + 7U) & ~7U;
++	uint32_t need = 16U + item_sz;
++	if (free_u < 32U || free_u + need > free_c || free_c > adsp_st.part_size) {
 +		wr32(adsp_st.hwlock, 0U, 0U);
-+		adsp_st.smp2p_our_off = at + 16U;
++		return false;
++	}
++	uint32_t at = adsp_st.part_off + free_u;
++	wr32(adsp_st.smem, at + 0U, AST_SMEM_CANARY | (item_id << 16));
++	wr32(adsp_st.smem, at + 4U, item_sz);
++	wr32(adsp_st.smem, at + 8U, item_sz - want_sz);
++	wr32(adsp_st.smem, at + 12U, 0U);
++	for (uint32_t i = 0; i < item_sz; i += 4U) {
++		wr32(adsp_st.smem, at + 16U + i, 0U);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr32(adsp_st.smem, adsp_st.part_off + 12U, free_u + need);
++	wr32(adsp_st.hwlock, 0U, 0U);
++	*off_out = at + 16U;
++	if (sz_out) *sz_out = item_sz;
++	return true;
++}
++
++static bool
++ast_smp2p_ensure_ours(void)
++{
++	if (!ast_smem_ensure_item(ITEM_SMP2P_OURS, (uint32_t)sizeof(struct ast_smp2p),
++	    &adsp_st.smp2p_our_off, NULL)) {
++		return false;
 +	}
 +	volatile uint8_t *p = (volatile uint8_t *)(adsp_st.smem + adsp_st.smp2p_our_off);
 +	for (uint32_t i = 0; i < sizeof(struct ast_smp2p); i += 4) {
@@ -673,6 +740,7 @@ index 0000000..a47fd87
 +		if (padded > qsz || avail < padded) break;
 +
 +		if (m.cmd == GLINK_VERSION) {
++			printf("SWEET ADSP: RX GLINK_VERSION p1=%u p2=%#x\n", m.p1, m.p2);
 +			ast_glink_send_cmd(GLINK_VERSION_ACK, m.p1, m.p2, NULL, 0);
 +			if (!adsp_st.glink_up) {
 +				adsp_st.glink_up = true;
@@ -685,6 +753,7 @@ index 0000000..a47fd87
 +			uint32_t n = m.p2 < 32 ? m.p2 : 32;
 +			for (uint32_t i = 0; i < n; i++) name[i] = (char)q[(tail + 8 + i) % qsz];
 +			name[n] = '\0';
++			printf("SWEET ADSP: RX GLINK_OPEN id=%u '%s'\n", m.p1, name);
 +			ast_glink_send_cmd(GLINK_OPEN_ACK, m.p1, 0, NULL, 0);
 +			if (strcmp(name, "PMIC_RTR_ADSP_APPS") == 0) {
 +				adsp_st.pmic_their_id = m.p1;
@@ -792,28 +861,50 @@ index 0000000..a47fd87
 +		return;
 +	}
 +
-+	(void)ast_pas_load_elf32(fw_dir, "adsp_dtb", AST_PAS_ADSP_DTB, AST_ADSP_DTB_PA, AST_ADSP_DTB_SIZE);
-+	(void)ast_smp2p_ensure_ours();
-+	(void)ast_rpmh_vote("lcx.lvl", 384U);
-+	(void)ast_rpmh_vote("lmx.lvl", 384U);
-+	(void)ast_aop_send("{class: image, res: load_state, name: adsp, val: on}");
++	bool dtb_ok = ast_pas_load_elf32(fw_dir, "adsp_dtb", AST_PAS_ADSP_DTB, AST_ADSP_DTB_PA, AST_ADSP_DTB_SIZE);
++	bool smp_ok = ast_smp2p_ensure_ours();
++	uint32_t d_sz = 0, q_sz = 0;
++	bool desc_ok = ast_smem_ensure_item(ITEM_GLINK_DESC, 32U, &adsp_st.desc_off, &d_sz);
++	bool q_ok = ast_smem_ensure_item(ITEM_GLINK_OUR_Q, 16384U, &adsp_st.our_q_off, &q_sz);
++	adsp_st.our_q_sz = q_sz;
++	if (desc_ok) {
++		wr32(adsp_st.smem, adsp_st.desc_off + 4U, 0U);
++		wr32(adsp_st.smem, adsp_st.desc_off + 8U, 0U);
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	bool lcx_ok = ast_rpmh_vote("lcx.lvl", 384U);
++	bool lmx_ok = ast_rpmh_vote("lmx.lvl", 384U);
++	bool aop_ok = ast_aop_send("{class: image, res: load_state, name: adsp, val: on}");
++	printf("SWEET ADSP: prep dtb=%d smp2p=%d desc=%d(%u) our_q=%d(%u) lcx=%d lmx=%d aop=%d\n",
++	    dtb_ok, smp_ok, desc_ok, d_sz, q_ok, q_sz, lcx_ok, lmx_ok, aop_ok);
 +	if (!ast_pas_load_elf32(fw_dir, "adsp", AST_PAS_ADSP, AST_ADSP_PA, AST_ADSP_SIZE)) {
 +		thread_terminate(current_thread());
 +		return;
 +	}
 +
-+	for (unsigned ms = 0; ms < 10000; ms += 50) {
++	bool glink_found = false;
++	for (unsigned ms = 0; ms < 15000; ms += 50) {
 +		uint32_t sz = 0;
 +		ast_smp2p_poll();
 +		if (ast_smem_find_item(ITEM_GLINK_DESC, &adsp_st.desc_off, &sz) &&
 +		    ast_smem_find_item(ITEM_GLINK_OUR_Q, &adsp_st.our_q_off, &adsp_st.our_q_sz) &&
 +		    ast_smem_find_item(ITEM_GLINK_THEIR_Q, &adsp_st.their_q_off, &adsp_st.their_q_sz)) {
-+			printf("SWEET ADSP: GLINK queues ready (ours=%u theirs=%u)\n",
-+			    adsp_st.our_q_sz, adsp_st.their_q_sz);
++			printf("SWEET ADSP: GLINK queues ready at %u ms (ours=%u theirs=%u)\n",
++			    ms, adsp_st.our_q_sz, adsp_st.their_q_sz);
 +			ast_glink_send_cmd(GLINK_VERSION, 1U, 0U, NULL, 0);
++			glink_found = true;
 +			break;
 +		}
 +		delay_for_interval(50, NSEC_PER_MSEC);
++	}
++	if (!glink_found) {
++		uint32_t t_st = adsp_st.smp2p_their_off ? rd32(adsp_st.smem, adsp_st.smp2p_their_off + 16U) : 0;
++		uint32_t s478 = 0, s479 = 0, s480 = 0, o478 = 0, o479 = 0, o480 = 0;
++		printf("SWEET ADSP: GLINK timeout smp2p_their=%#x state=%#x 478=%d(%u) 479=%d(%u) 480=%d(%u)\n",
++		    adsp_st.smp2p_their_off, t_st,
++		    ast_smem_find_item(478, &o478, &s478), s478,
++		    ast_smem_find_item(479, &o479, &s479), s479,
++		    ast_smem_find_item(480, &o480, &s480), s480);
 +	}
 +
 +	for (;;) {
