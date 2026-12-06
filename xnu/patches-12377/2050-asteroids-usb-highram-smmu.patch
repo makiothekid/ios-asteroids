@@ -1,0 +1,51 @@
+diff --git a/bsd/dev/sweet_smmu.c b/bsd/dev/sweet_smmu.c
+index d7dc290..8e641bd 100644
+--- a/bsd/dev/sweet_smmu.c
++++ b/bsd/dev/sweet_smmu.c
+@@ -118,8 +118,18 @@ smmu_bank_create(void)
+ 	}
+ 	uint64_t l1_pa = ptoa_64(pn);
+ 	volatile uint64_t *l1 = (volatile uint64_t *)l1v;
+-	for (unsigned i = 2; i < 10; i++) {
+-		l1[i] = (uint64_t)i << 30 | 1u << 10 | 2u << 8 | 1u << 6 | 1;
++	/* The phone's ADT-managed high RAM is 0x8c0000000..0x9f3fffffff;
++	 * the live DT confirms the containing 0x8c0000000..0x9ffffffff
++	 * blocks are RAM. Do not identity-map the 25 GiB gap from low DRAM. */
++	if (sweet_board_asteroids()) {
++		for (unsigned i = 35; i < 40; i++) {
++			l1[i] = (uint64_t)i << 30 | 1u << 10 | 2u << 8 | 1u << 6 | 1;
++		}
++	} else {
++		/* SWEET/beryllium's original 2..10 GiB window. */
++		for (unsigned i = 2; i < 10; i++) {
++			l1[i] = (uint64_t)i << 30 | 1u << 10 | 2u << 8 | 1u << 6 | 1;
++		}
+ 	}
+ 	/*
+ 	 * The walker reads this table non-cacheably (TCR IRGN/ORGN 0) from DRAM;
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index a0ca7a6..79ff225 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1228,11 +1228,17 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
+-	/* The shared SMMU bank currently maps only [2, 10) GiB. The phone can
+-	 * allocate DMA above this window; a successful SID map alone is not enough. */
+-	if ((sweet_board_beryllium() || sweet_board_asteroids()) &&
++	/* A successful SID map is not proof that the allocated buffer lies in its
++	 * page table. Asteroids' contiguous high RAM is mapped at [35, 40) GiB;
++	 * beryllium retains the original [2, 10) GiB identity window. */
++	if (sweet_board_asteroids() &&
++	    (ud.dma_pa < 0x8c0000000ull || ud.dma_pa + UD_SIZE > 0xa00000000ull)) {
++		printf("SWEET USB: DMA 0x%llx outside asteroids high-RAM SMMU map; gadget disabled\n", ud.dma_pa);
++		return;
++	}
++	if (sweet_board_beryllium() &&
+ 	    (ud.dma_pa < 0x80000000ull || ud.dma_pa + UD_SIZE > 0x280000000ull)) {
+-		printf("SWEET USB: DMA 0x%llx outside SMMU identity map; gadget disabled\n", ud.dma_pa);
++		printf("SWEET USB: DMA 0x%llx outside beryllium SMMU map; gadget disabled\n", ud.dma_pa);
+ 		return;
+ 	}
+ 	ud_if_create();

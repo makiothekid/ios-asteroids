@@ -1,0 +1,340 @@
+diff --git a/bsd/dev/sweet_dsi_asteroids.c b/bsd/dev/sweet_dsi_asteroids.c
+index f7c669f..4a73933 100644
+--- a/bsd/dev/sweet_dsi_asteroids.c
++++ b/bsd/dev/sweet_dsi_asteroids.c
+@@ -22,6 +22,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+@@ -35,6 +36,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_panel_mode(void);
+ void sweet_panel_post_level(uint32_t level);
+ void sweet_panel_post_power(bool on);
++void sweet_panel_als_report(uint32_t millilux);
+ 
+ #define DSI0_PA                 0x0ae94000u
+ #define DSI0_SIZE               0x1000u
+@@ -69,6 +71,131 @@ static bool panel_on = true, panel_level_known;
+ static uint32_t panel_level;
+ static unsigned panel_sent, panel_timeouts;
+ 
++/* Auto-brightness (hakios backlight_core.h log2 curve + hysteresis + slider offset) */
++#define BL_LEVEL_MAX            1000u
++#define BL_LUX_HYSTERESIS_Q8    64u
++#define BL_STEP_UP_DIV          4u
++#define BL_STEP_DOWN_DIV        16u
++#define BL_STEP_MIN             128u
++
++static const uint32_t bl_gamma_table[17] = {
++	0, 147, 676, 1648, 3104, 5072, 7574, 10632, 14263, 18482, 23303, 28739, 34802, 41503, 48853, 56860, 65535,
++};
++static const struct { uint32_t lux, level; } bl_auto_curve[] = {
++	{ 0, 60 }, { 2, 130 }, { 10, 220 }, { 30, 310 }, { 100, 410 }, { 300, 530 },
++	{ 1000, 670 }, { 3000, 810 }, { 10000, 930 }, { 30000, 1000 },
++};
++
++static uint32_t bl_auto = 0;
++static uint32_t bl_lux = 300000;        /* millilux (default 300 lux) */
++static uint32_t bl_lux_ref = 300000;
++static uint32_t bl_level_ui = 530;      /* 0..1000 */
++static uint32_t bl_level_q10 = 530u << 10;
++static int32_t  bl_offset = 0;
++static uint32_t bl_raw_now = 1024;
++static bool     bl_ignore_next_offset = false;
++
++static uint32_t
++bl_light_q16(uint32_t level)
++{
++	if (level >= BL_LEVEL_MAX) {
++		return bl_gamma_table[16];
++	}
++	uint32_t at = level * 16 * 256 / BL_LEVEL_MAX;
++	uint32_t i = at >> 8, part = at & 255;
++	return bl_gamma_table[i] + (uint32_t)(((uint64_t)(bl_gamma_table[i + 1] - bl_gamma_table[i]) * part) >> 8);
++}
++
++static uint32_t
++bl_level_to_raw(uint32_t level)
++{
++	return PANEL_MIN_LEVEL + (uint32_t)(((uint64_t)(PANEL_MAX_LEVEL - PANEL_MIN_LEVEL) * bl_light_q16(level) + 32767) / 65535);
++}
++
++static uint32_t
++bl_raw_to_level(uint32_t raw)
++{
++	if (raw <= PANEL_MIN_LEVEL) {
++		return 0;
++	}
++	if (raw >= PANEL_MAX_LEVEL) {
++		return BL_LEVEL_MAX;
++	}
++	uint32_t lo = 0, hi = BL_LEVEL_MAX;
++	while (lo < hi) {
++		uint32_t mid = (lo + hi) >> 1;
++		if (bl_level_to_raw(mid) < raw) {
++			lo = mid + 1;
++		} else {
++			hi = mid;
++		}
++	}
++	return lo;
++}
++
++static uint32_t
++bl_log2_lux_q8(uint32_t millilux)
++{
++	uint64_t x = (uint64_t)millilux + 1000;
++	uint32_t whole = 0;
++	while ((x >> 1) >= 1000) {
++		x >>= 1;
++		whole++;
++	}
++	uint32_t t = (uint32_t)((x - 1000) * 256 / 1000);
++	uint32_t frac = (t * (358 - (t * 102 >> 8))) >> 8;
++	return whole * 256 + (frac > 255 ? 255 : frac);
++}
++
++static uint32_t
++bl_auto_level(uint32_t millilux)
++{
++	uint32_t at = bl_log2_lux_q8(millilux);
++	unsigned npts = (unsigned)(sizeof(bl_auto_curve) / sizeof(bl_auto_curve[0]));
++	for (unsigned i = 0; i + 1 < npts; i++) {
++		uint32_t x0 = bl_log2_lux_q8(bl_auto_curve[i].lux * 1000u);
++		uint32_t x1 = bl_log2_lux_q8(bl_auto_curve[i + 1].lux * 1000u);
++		uint32_t y0 = bl_auto_curve[i].level, y1 = bl_auto_curve[i + 1].level;
++		if (at <= x1) {
++			if (at <= x0 || x1 == x0) {
++				return y0;
++			}
++			return y0 + (uint32_t)((uint64_t)(y1 - y0) * (at - x0) / (x1 - x0));
++		}
++	}
++	return bl_auto_curve[npts - 1].level;
++}
++
++static uint32_t
++bl_auto_target(uint32_t millilux, int32_t offset)
++{
++	int64_t lvl = (int64_t)bl_auto_level(millilux) + (int64_t)offset;
++	return lvl < 0 ? 0u : (lvl > (int64_t)BL_LEVEL_MAX ? BL_LEVEL_MAX : (uint32_t)lvl);
++}
++
++static uint32_t
++bl_step_q10(uint32_t now, uint32_t target)
++{
++	if (now < target) {
++		uint32_t move = (target - now) / BL_STEP_UP_DIV;
++		if (move < BL_STEP_MIN) move = BL_STEP_MIN;
++		return (target - now) < move ? target : now + move;
++	}
++	if (now > target) {
++		uint32_t move = (now - target) / BL_STEP_DOWN_DIV;
++		if (move < BL_STEP_MIN) move = BL_STEP_MIN;
++		return (now - target) < move ? target : now - move;
++	}
++	return now;
++}
++
++SYSCTL_NODE(_kern, OID_AUTO, sweet_bl, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Asteroids OLED backlight & auto-brightness");
++SYSCTL_UINT(_kern_sweet_bl, OID_AUTO, auto_en, CTLFLAG_RW | CTLFLAG_LOCKED, &bl_auto, 0, "Enable kernel auto-brightness");
++SYSCTL_UINT(_kern_sweet_bl, OID_AUTO, lux, CTLFLAG_RW | CTLFLAG_LOCKED, &bl_lux, 0, "Ambient light in millilux");
++SYSCTL_UINT(_kern_sweet_bl, OID_AUTO, level, CTLFLAG_RD | CTLFLAG_LOCKED, &bl_level_ui, 0, "Target brightness 0..1000");
++SYSCTL_UINT(_kern_sweet_bl, OID_AUTO, raw, CTLFLAG_RD | CTLFLAG_LOCKED, &bl_raw_now, 0, "Current panel DBV 10..4095");
++SYSCTL_INT(_kern_sweet_bl, OID_AUTO, offset, CTLFLAG_RW | CTLFLAG_LOCKED, &bl_offset, 0, "Auto-brightness user offset");
++
+ static inline uint32_t
+ dsi_rd(uint32_t reg)
+ {
+@@ -189,19 +316,58 @@ panel_thread(void *arg, wait_result_t wr)
+ 		if (l & REQ_PENDING) {
+ 			panel_level = l & 0xfffu;
+ 			panel_level_known = true;
++			bl_raw_now = panel_level;
++			bl_level_ui = bl_raw_to_level(panel_level);
++			bl_level_q10 = bl_level_ui << 10;
++			if (__atomic_load_n(&bl_auto, __ATOMIC_RELAXED) != 0 && !bl_ignore_next_offset) {
++				bl_offset = (int32_t)bl_level_ui - (int32_t)bl_auto_level(__atomic_load_n(&bl_lux, __ATOMIC_RELAXED));
++			}
++			bl_ignore_next_offset = false;
+ 			if (panel_on) {
+ 				int rc = panel_set_level(panel_level);
+ 				if (rc) {
+ 					printf("SWEET PANEL: brightness %u timed out\n", panel_level);
+ 				}
+ 			}
++		} else if (__atomic_load_n(&bl_auto, __ATOMIC_RELAXED) != 0 && panel_on) {
++			uint32_t cur_lux = __atomic_load_n(&bl_lux, __ATOMIC_RELAXED);
++			uint32_t a = bl_log2_lux_q8(cur_lux), b = bl_log2_lux_q8(bl_lux_ref);
++			if ((a > b ? a - b : b - a) > BL_LUX_HYSTERESIS_Q8) {
++				bl_lux_ref = cur_lux;
++			}
++			uint32_t tgt = bl_auto_target(bl_lux_ref, bl_offset);
++			uint32_t next_q10 = bl_step_q10(bl_level_q10, tgt << 10);
++			if (next_q10 != bl_level_q10) {
++				bl_level_q10 = next_q10;
++				bl_level_ui = next_q10 >> 10;
++				uint32_t raw = bl_level_to_raw(bl_level_ui);
++				if (raw != panel_level) {
++					panel_level = raw;
++					bl_raw_now = raw;
++					panel_level_known = true;
++					(void)panel_set_level(raw);
++				}
++			}
+ 		}
+-		/* a request posted between the exchanges above and this wait is picked up 100 ms later at the latest */
+-		assert_wait_timeout(&panel_event, THREAD_UNINT, 100, NSEC_PER_MSEC);
++		/* 50 ms tick when auto-brightness is active, 100 ms idle */
++		assert_wait_timeout(&panel_event, THREAD_UNINT,
++		    __atomic_load_n(&bl_auto, __ATOMIC_RELAXED) ? 50 : 100, NSEC_PER_MSEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+ }
+ 
++void
++sweet_panel_als_report(uint32_t millilux)
++{
++	if (millilux > 100000000u) {
++		millilux = 100000000u;
++	}
++	__atomic_store_n(&bl_lux, millilux, __ATOMIC_RELAXED);
++	if (__atomic_load_n(&bl_auto, __ATOMIC_RELAXED) != 0) {
++		thread_wakeup(&panel_event);
++	}
++}
++
+ /* 0 when the panel driver is off (another board, sweetpanel=0, or the mapping failed), else the sweetpanel level. */
+ int
+ sweet_panel_mode(void)
+@@ -213,13 +379,13 @@ sweet_panel_mode(void)
+ 	if (!sweet_board_asteroids()) {
+ 		return 0;
+ 	}
+-	/*
+-	 * Default 2. ast3 (service without calibration): iOS 26's backboardd dereferenced NULL right after it matched the
+-	 * service (CoreBrightness's fallback without "backlight-calibration-parameters"); SweetFramebuffer.cpp now
+-	 * publishes the calibration and the marketing table: brightness works with it (ast4/ast5), but then backboardd
+-	 * aborts (push_surface assertion, ogl-context.cpp) whenever it draws into an offscreen target: the wallpaper
+-	 * poster, recents. Default 1 again (ast5-p1: no crash) until that is understood; sweetpanel=2 for the slider.
+-	 */
++	int auto_arg = 0, lux_arg = 300000;
++	if (PE_parse_boot_argn("sweetbl_auto", &auto_arg, sizeof(auto_arg))) {
++		bl_auto = auto_arg ? 1u : 0u;
++	}
++	if (PE_parse_boot_argn("sweetbl_lux", &lux_arg, sizeof(lux_arg)) && lux_arg >= 0) {
++		bl_lux = bl_lux_ref = (uint32_t)lux_arg;
++	}
+ 	int mode = 1;
+ 	PE_parse_boot_argn("sweetpanel", &mode, sizeof(mode));
+ 	if (mode <= 0) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d04637a..819a392 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -76,6 +76,7 @@ extern "C" uint32_t sweet_gpu_fence_snapshot(void);     /* bsd/dev/sweet_a630.c
+ extern "C" bool sweet_gpu_blit_window(uint64_t pa, uint64_t size);      /* bsd/dev/sweet_a630.c (0240) */
+ extern "C" uint32_t sweet_gpu_blit(uint64_t src_pa, uint32_t src_pitch, uint64_t dst_pa, uint32_t dst_pitch, uint32_t w, uint32_t h);
+ extern "C" bool sweet_gpu_fence_passed(uint32_t fence);                    /* bsd/dev/sweet_fb.c: sysctl kern.sweet_fb_hud (patch 0213) */
++extern "C" uint32_t sweet_gpu_epoch(void);     /* bsd/dev/sweet_a630.c: recovery generation (2015) */
+ 
+ /*
+  * 0228: per-frame trace for frame pacing (sysctl kern.sweet_fb_trace). One record per swap id (ring of 128, index id & 127):
+@@ -383,8 +384,11 @@ public:
+ 	bool          fSwapSync;
+ 	uint32_t      fSwapNewest, fSwapScanID, fSwapPrevScan, fSwapDone, fCurSwapID;
+ 	uint32_t      fPendFence;       /* 0229: newest GPU fence submitted when the pending swap arrived */
++	uint32_t      fPendEpoch;       /* 2051: A810 recovery voids fences but does not finish their pixels */
++	bool          fPendTimeoutLogged;
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
+ 	bool          gpuGateOpen(uint64_t now);
++	bool          dropVoidedFrame(SweetSurface **released); /* called under fLock; release after unlocking */
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+ 	bool          fWatching;        /* a frame is queued: the swap timer polls for its latch every 500 us */
+ 	void          latchWatch(void);
+@@ -1070,9 +1074,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(nextUS);
+ 		return;
+ 	}
++	SweetSurface *taken[4] = {};
++	(void)fb->dropVoidedFrame(taken);
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0 && fb->gpuGateOpen(mach_absolute_time());
+ 	uint8_t *rec = NULL;
+-	SweetSurface *taken[4] = {};
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+ 		if (rec != NULL) {
+@@ -1147,6 +1152,31 @@ sweet_fb_gpuhold_ms(void)
+ 	return ms;
+ }
+ 
++/* A810 recovery marks every old fence passed even though its rendering was
++ * void. Never scan that swap: leave the last good frame visible, release its
++ * pending IOSurface holds and complete SwapWait so CA can render a fresh one.
++ * Called with fLock held; the caller releases 'released' after unlocking. */
++bool
++AppleCLCD::dropVoidedFrame(SweetSurface **released)
++{
++	if (!sweet_board_asteroids() || !fDirty || sweet_gpu_epoch() == fPendEpoch) {
++		return false;
++	}
++	uint32_t id = get32(fPending, 0x50);
++	memcpy(released, fPendHold, sizeof(fPendHold));
++	bzero(fPendHold, sizeof(fPendHold));
++	fDirty = false;
++	if ((int32_t)(id - fSwapDone) > 0) {
++		__atomic_store_n(&fSwapDone, id, __ATOMIC_RELEASE);
++		if (struct sweet_fb_trace_rec *tr = sweet_fb_trace_of(id)) {
++			tr->done = mach_absolute_time();
++		}
++	}
++	IOLog("SWEET FB: dropped voided A810 swap %u after GPU recovery (epoch %u -> %u)\n",
++	    id, fPendEpoch, sweet_gpu_epoch());
++	return true;
++}
++
+ bool
+ AppleCLCD::gpuGateOpen(uint64_t now)
+ {
+@@ -1156,6 +1186,15 @@ AppleCLCD::gpuGateOpen(uint64_t now)
+ 	uint64_t cap;
+ 	nanoseconds_to_absolutetime(sweet_fb_gpuhold_ms() * NSEC_PER_MSEC, &cap);
+ 	if (now - fPendAbs > cap) {
++		if (sweet_board_asteroids()) {
++			/* A delayed GPU frame must not be copied half-drawn. On recovery,
++			 * dropVoidedFrame completes its swap without presenting it. */
++			if (!fPendTimeoutLogged) {
++				fSt.gpuHoldTimeouts++;
++				fPendTimeoutLogged = true;
++			}
++			return false;
++		}
+ 		fSt.gpuHoldTimeouts++;
+ 		fPendFence = 0;
+ 		return true;
+@@ -1181,6 +1220,11 @@ AppleCLCD::swapFired(OSObject *owner, IOTimerEventSource *)
+ 		IOLockUnlock(fb->fLock);
+ 		return;
+ 	}
++	if (fb->dropVoidedFrame(taken)) {
++		IOLockUnlock(fb->fLock);
++		sweet_hold_release(taken);
++		return;
++	}
+ 	/* 0241: the GPU scan-out copy needs no hold: it is queued behind the frame's own GPU work on the same ring */
+ 	if (!fb->scanGpuActive() && !fb->gpuGateOpen(mach_absolute_time())) {
+ 		IOLockUnlock(fb->fLock);
+@@ -1386,7 +1430,9 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ 	IOLockLock(fLock);
+ 	fSt.swaps++;
++	fPendEpoch = sweet_gpu_epoch();
+ 	fPendFence = sweet_gpu_fence_snapshot();
++	fPendTimeoutLogged = false;
+ 	fPendAbs = mach_absolute_time();
+ 	__atomic_store_n(&fSwapNewest, get32(rec, 0x50), __ATOMIC_RELEASE);
+ 	{

@@ -1,0 +1,1111 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -119,6 +119,7 @@ bsd/dev/sweet_a810_msm.c		standard
+ bsd/dev/sweet_wifi_asteroids.c		standard
+ bsd/dev/sweet_audio_asteroids.c		standard
+ bsd/dev/sweet_usb_asteroids.c		standard
++bsd/dev/sweet_adsp_asteroids.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_reboot.c			standard
+diff --git a/bsd/dev/sweet_adsp_asteroids.c b/bsd/dev/sweet_adsp_asteroids.c
+new file mode 100644
+index 0000000..a47fd87
+--- /dev/null
++++ b/bsd/dev/sweet_adsp_asteroids.c
+@@ -0,0 +1,867 @@
++/*
++ * Nothing Phone (3a) "asteroids" (SM7635 volcano): ADSP bring-up + PMIC GLINK Battery + SSC ALS + Audio probe.
++ * Boot-arg: sweetadsp=1 (off by default). Firmware path: /private/var/db/fw/adsp/ (or /fw/adsp/).
++ *
++ * Verified hardware map from live.dts & boot_r2_120hz.txt:
++ *   - SMEM:               0x81d00000 + 0x200000 (ADSP partition hosts=(0,2) at +0x19f000, size 0x60000)
++ *   - tcsr_mutex[3]:      0x01f43000 (SMEM hardware spinlock)
++ *   - AOSS QMP (AOP):     0x0c300000 + 0x400
++ *   - IPCC MPROC:         0x00405000 + 0x1000 (AOP=client 0 sig 0; LPASS=client 3, GLINK=sig 0, SMP2P=sig 2)
++ *   - apps_rsc drv-2:     0x17a20000, TCS_BASE 0xd00 (lcx.lvl, lmx.lvl = 384)
++ *   - q6_adsp_dtb_region: 0x99280000 + 0x80000 (PAS_ID 36)
++ *   - adspslpi_region:    0x99300000 + 0x2800000 (PAS_ID 1)
++ *   - GLINK channels:     "IPCRTR", "PMIC_RTR_ADSP_APPS", "adsp_apps", "fastrpcglink-apps-dsp"
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/stat.h>
++#include <sys/vnode.h>
++#include <sys/kauth.h>
++#include <sys/uio.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
++#include <pexpert/pexpert.h>
++#include "sweet_board.h"
++#include "sweet_audio_ast_smem.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_dma_sync_va(const void *va, vm_size_t len);
++extern void sweet_panel_als_report(uint32_t millilux);
++
++void sweet_adsp_asteroids_init(void);
++bool sweet_battery_asteroids_read(unsigned *percent, unsigned *mv, int *ma,
++    bool *external, bool *charging, bool *full, bool *current_valid);
++
++#define AST_SMEM_PA             0x81d00000ULL
++#define AST_SMEM_SIZE           0x00200000ULL
++#define AST_TCSR_SMEM_LOCK_PA   0x01f43000ULL   /* tcsr_mutex lock #3 */
++#define AST_AOP_PA              0x0c300000ULL
++#define AST_IPCC_PA             0x00405000ULL
++#define AST_CMDDB_PA            0x81c60000ULL
++#define AST_CMDDB_SIZE          0x00020000ULL
++#define AST_RSC_PA              0x17a20000ULL
++#define AST_ADSP_DTB_PA         0x99280000ULL
++#define AST_ADSP_DTB_SIZE       0x00080000ULL
++#define AST_ADSP_PA             0x99300000ULL
++#define AST_ADSP_SIZE           0x02800000ULL
++
++#define AST_PAS_ADSP            1ULL
++#define AST_PAS_ADSP_DTB        36ULL
++#define AST_SCM_INTERRUPTED     1ULL
++#define AST_SCM_PAS_INIT_IMAGE  0x42000201U
++#define AST_SCM_PAS_MEM_SETUP   0x42000202U
++#define AST_SCM_PAS_AUTH_RESET  0x42000205U
++
++#define AST_IPCC_SEND           0x0cU
++#define AST_IPCC_AOP            0U
++#define AST_IPCC_LPASS          3U
++#define AST_IPCC_SIG_GLINK      0U
++#define AST_IPCC_SIG_SMP2P      2U
++
++#define QMP_MAGIC               0x00U
++#define QMP_MAGIC_VAL           0x4d41494cU
++#define QMP_VERSION             0x04U
++#define QMP_THEIR_LINK          0x0cU
++#define QMP_THEIR_LINK_ACK      0x10U
++#define QMP_THEIR_CHANNEL       0x14U
++#define QMP_THEIR_CHANNEL_ACK   0x18U
++#define QMP_OUR_LINK            0x24U
++#define QMP_OUR_LINK_ACK        0x28U
++#define QMP_OUR_CHANNEL         0x2cU
++#define QMP_OUR_CHANNEL_ACK     0x30U
++#define QMP_OUR_BOX_SIZE        0x34U
++#define QMP_OUR_BOX             0x38U
++#define QMP_UP                  0x0000ffffU
++
++#define SMP2P_MAGIC             0x504d5324U
++#define SMP2P_VERSION           1U
++#define SMP2P_RESTART_ACKS      1U
++#define SMP2P_RESTART_DONE      (1U << 0)
++#define SMP2P_RESTART_ACK       (1U << 1)
++#define ITEM_SMP2P_OURS         429U
++#define ITEM_SMP2P_THEIRS       443U
++#define ITEM_GLINK_DESC         478U
++#define ITEM_GLINK_OUR_Q        479U
++#define ITEM_GLINK_THEIR_Q      480U
++
++#define GLINK_VERSION           0U
++#define GLINK_VERSION_ACK       1U
++#define GLINK_OPEN              2U
++#define GLINK_CLOSE             3U
++#define GLINK_OPEN_ACK          4U
++#define GLINK_INTENT            5U
++#define GLINK_DONE              6U
++#define GLINK_INTENT_REQ        7U
++#define GLINK_INTENT_REQ_ACK    8U
++#define GLINK_DATA              9U
++#define GLINK_CLOSE_ACK         11U
++#define GLINK_DATA_MORE         12U
++#define GLINK_DONE_REUSE        14U
++#define GLINK_SIGNALS           15U
++
++#define BATTMGR_OWNER           32778U
++#define BATTMGR_REQ             1U
++#define BATTMGR_BATT_GET        0x30U
++#define BATTMGR_USB_GET         0x32U
++#define BATT_STATUS             0U
++#define BATT_CAPACITY           4U
++#define BATT_VOLT_NOW           7U
++#define BATT_CURR_NOW           9U
++#define USB_ONLINE              0U
++
++#ifndef PAGE_SIZE
++#define PAGE_SIZE               0x4000ULL
++#define PAGE_MASK               (PAGE_SIZE - 1ULL)
++#endif
++
++struct ast_smp2p {
++	uint32_t magic;
++	uint32_t version;
++	uint32_t processors;
++	uint32_t counts;
++	uint32_t flags;
++	struct {
++		char name[16];
++		uint32_t value;
++	} entry[16];
++};
++
++struct ast_glink_msg {
++	uint16_t cmd;
++	uint16_t p1;
++	uint32_t p2;
++};
++
++struct ast_battmgr_msg {
++	uint32_t owner;
++	uint32_t type;
++	uint32_t opcode;
++	uint32_t words[3];
++};
++
++static struct {
++	bool started;
++	vm_offset_t smem, aop, ipcc, hwlock;
++	uint32_t part_off, part_size, cacheline;
++	uint32_t smp2p_our_off, smp2p_their_off;
++	uint32_t desc_off, our_q_off, their_q_off;
++	uint32_t our_q_sz, their_q_sz;
++	bool glink_up;
++	bool pmic_open, qrtr_open, gpr_open;
++	uint32_t pmic_their_id, pmic_intent_id;
++	uint32_t qrtr_their_id, qrtr_intent_id;
++	volatile uint32_t batt_answers;
++	uint32_t batt_op, batt_prop, batt_val, batt_res;
++	uint32_t lock;
++	bool valid;
++	unsigned pct, mv;
++	int ma;
++	bool ext, chg, full, cur_valid;
++} adsp_st;
++
++static inline uint32_t
++rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(const volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint64_t
++ast_scm(uint32_t fn, uint32_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *val)
++{
++	uint64_t r[8] = { fn, arginfo, a0, a1, a2, 0, 0, 0 };
++	for (unsigned i = 0; i < 1000; i++) {
++		register uint64_t x0 __asm__("x0") = r[0];
++		register uint64_t x1 __asm__("x1") = r[1];
++		register uint64_t x2 __asm__("x2") = r[2];
++		register uint64_t x3 __asm__("x3") = r[3];
++		register uint64_t x4 __asm__("x4") = r[4];
++		register uint64_t x5 __asm__("x5") = r[5];
++		register uint64_t x6 __asm__("x6") = r[6];
++		register uint64_t x7 __asm__("x7") = r[7];
++		__asm__ volatile ("smc #0"
++		    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++		    :
++		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++		if (x0 != AST_SCM_INTERRUPTED) {
++			if (val) {
++				*val = x1;
++			}
++			return x0;
++		}
++		r[0] = AST_SCM_INTERRUPTED;
++		r[6] = x6;
++	}
++	return (uint64_t)-1;
++}
++
++static int
++ast_read_file(const char *path, void **buf_out, size_t *sz_out, size_t max_sz)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int err = vnode_open(path, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (err != 0) {
++		return err;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	err = vnode_getattr(vp, &va, ctx);
++	if (err != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_data_size == 0 || va.va_data_size > max_sz) {
++		(void)vnode_close(vp, FREAD, ctx);
++		return err ? err : EINVAL;
++	}
++	size_t sz = (size_t)va.va_data_size;
++	void *buf = kalloc_data(sz, Z_WAITOK);
++	if (!buf) {
++		(void)vnode_close(vp, FREAD, ctx);
++		return ENOMEM;
++	}
++	int resid = 0;
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)sz, 0, UIO_SYSSPACE,
++	    IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	(void)vnode_close(vp, FREAD, ctx);
++	if (err != 0 || resid != 0) {
++		kfree_data(buf, sz);
++		return err ? err : EIO;
++	}
++	*buf_out = buf;
++	*sz_out = sz;
++	return 0;
++}
++
++static bool
++ast_aop_send(const char *msg)
++{
++	if (!adsp_st.aop || !adsp_st.ipcc) {
++		return false;
++	}
++	if (rd32(adsp_st.aop, QMP_MAGIC) != QMP_MAGIC_VAL || rd32(adsp_st.aop, QMP_VERSION) != 1) {
++		return false;
++	}
++	uint32_t box = rd32(adsp_st.aop, QMP_OUR_BOX);
++	uint32_t sz = rd32(adsp_st.aop, QMP_OUR_BOX_SIZE);
++	if (box < 0x3cU || sz < 68U || box + sz > 0x400U) {
++		return false;
++	}
++	if (rd32(adsp_st.aop, QMP_OUR_LINK) != QMP_UP) {
++		wr32(adsp_st.aop, QMP_THEIR_LINK_ACK, rd32(adsp_st.aop, QMP_THEIR_LINK));
++		wr32(adsp_st.aop, QMP_OUR_LINK, QMP_UP);
++		wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_AOP << 16) | 0U);
++		for (unsigned ms = 0; ms < 1000 && rd32(adsp_st.aop, QMP_OUR_LINK_ACK) != QMP_UP; ms++) {
++			delay(1000);
++		}
++		if (rd32(adsp_st.aop, QMP_OUR_LINK_ACK) != QMP_UP) {
++			return false;
++		}
++		wr32(adsp_st.aop, QMP_OUR_CHANNEL, QMP_UP);
++		wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_AOP << 16) | 0U);
++		for (unsigned ms = 0; ms < 1000 && rd32(adsp_st.aop, QMP_THEIR_CHANNEL) != QMP_UP; ms++) {
++			delay(1000);
++		}
++		if (rd32(adsp_st.aop, QMP_THEIR_CHANNEL) != QMP_UP) {
++			return false;
++		}
++		wr32(adsp_st.aop, QMP_THEIR_CHANNEL_ACK, QMP_UP);
++		wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_AOP << 16) | 0U);
++		for (unsigned ms = 0; ms < 1000 && rd32(adsp_st.aop, QMP_OUR_CHANNEL_ACK) != QMP_UP; ms++) {
++			delay(1000);
++		}
++		if (rd32(adsp_st.aop, QMP_OUR_CHANNEL_ACK) != QMP_UP) {
++			return false;
++		}
++	}
++	size_t len = strlen(msg);
++	if (len >= 60) {
++		return false;
++	}
++	uint32_t mlen = (uint32_t)((len + 3U) & ~3U);
++	for (size_t i = 0; i < mlen; i += 4) {
++		uint32_t w = 0;
++		for (unsigned j = 0; j < 4; j++) {
++			uint8_t c = (i + j < len) ? (uint8_t)msg[i + j] : 0U;
++			w |= (uint32_t)c << (j * 8U);
++		}
++		wr32(adsp_st.aop, box + 4U + (uint32_t)i, w);
++	}
++	wr32(adsp_st.aop, box, mlen);
++	wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_AOP << 16) | 0U);
++	for (unsigned ms = 0; ms < 1000; ms++) {
++		if (rd32(adsp_st.aop, box) == 0) {
++			return true;
++		}
++		delay(1000);
++	}
++	return false;
++}
++
++static uint32_t
++ast_cmddb_addr(const char *name)
++{
++	vm_offset_t db = ml_io_map((vm_offset_t)AST_CMDDB_PA, (vm_size_t)AST_CMDDB_SIZE);
++	if (!db || rd32(db, 4) != 0x0c0330dbU) {
++		return 0;
++	}
++	uint64_t key = 0;
++	for (unsigned i = 0; i < 8 && name[i]; i++) {
++		key |= (uint64_t)(uint8_t)name[i] << (i * 8U);
++	}
++	for (unsigned s = 0; s < 8; s++) {
++		uint32_t h = 8U + s * 16U;
++		uint16_t slv = (uint16_t)rd32(db, h);
++		uint16_t cnt = (uint16_t)(rd32(db, h + 4) >> 16);
++		uint32_t off = rd32(db, h + 12);
++		if (!slv) {
++			break;
++		}
++		for (unsigned i = 0; i < cnt; i++) {
++			uint32_t e = 0x88U + off + i * 24U;
++			if (e + 24U > AST_CMDDB_SIZE) {
++				break;
++			}
++			uint64_t ek = (uint64_t)rd32(db, e) | ((uint64_t)rd32(db, e + 4) << 32);
++			if (ek == key) {
++				return rd32(db, e + 16);
++			}
++		}
++	}
++	return 0;
++}
++
++static bool
++ast_rpmh_vote(const char *name, uint32_t val)
++{
++	uint32_t addr = ast_cmddb_addr(name);
++	if (!addr) {
++		printf("SWEET ADSP: cmd-db missing %s\n", name);
++		return false;
++	}
++	vm_offset_t rsc = ml_io_map((vm_offset_t)AST_RSC_PA, 0x10000);
++	if (!rsc) {
++		return false;
++	}
++	for (unsigned t = 0; t < 3; t++) {
++		uint32_t base = 0xd00U + t * 0x2a0U;
++		if (rd32(rsc, base + 0x28) != 0 && rd32(rsc, base + 0x24) == 0 && rd32(rsc, base + 0x2c) == 0) {
++			uint32_t bit = 1U << t;
++			wr32(rsc, 0xd00U, rd32(rsc, 0xd00U) & ~bit);
++			wr32(rsc, base + 0x34, 8U | (1U << 8) | (1U << 16));
++			wr32(rsc, base + 0x38, addr);
++			wr32(rsc, base + 0x3c, val);
++			wr32(rsc, base + 0x20, 1U);
++			wr32(rsc, base + 0x2c, 1U);
++			wr32(rsc, base + 0x24, (1U << 16));
++			wr32(rsc, base + 0x24, (1U << 16) | (1U << 24));
++			for (unsigned us = 0; us < 50000; us++) {
++				uint32_t st = rd32(rsc, base + 0x40);
++				if (rd32(rsc, base + 0x28) != 0 && (st & ((1U << 8) | (1U << 16))) == ((1U << 8) | (1U << 16))) {
++					wr32(rsc, base + 0x24, 0);
++					wr32(rsc, base + 0x2c, 0);
++					wr32(rsc, base + 0x20, 0);
++					wr32(rsc, 0xd08U, bit);
++					return true;
++				}
++				delay(1);
++			}
++			return false;
++		}
++	}
++	return false;
++}
++
++static bool
++ast_pas_load_elf32(const char *dir, const char *stem, uint64_t pas_id, uint64_t mem_pa, uint64_t mem_sz)
++{
++	char mdt_path[128];
++	snprintf(mdt_path, sizeof(mdt_path), "%s/%s.mdt", dir, stem);
++	void *mdt = NULL;
++	size_t mdt_sz = 0;
++	if (ast_read_file(mdt_path, &mdt, &mdt_sz, 0x100000) != 0) {
++		printf("SWEET ADSP: cannot read %s\n", mdt_path);
++		return false;
++	}
++	const uint8_t *eh = (const uint8_t *)mdt;
++	if (mdt_sz < 52 || eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F' || eh[4] != 1) {
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++	uint32_t phoff = *(const uint32_t *)(eh + 28);
++	uint16_t phent = *(const uint16_t *)(eh + 42);
++	uint16_t phnum = *(const uint16_t *)(eh + 44);
++	if (phent < 32 || (uint64_t)phoff + (uint64_t)phnum * phent > mdt_sz) {
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++
++	uint64_t min_paddr = ~0ULL;
++	uint64_t max_paddr = 0;
++	for (uint16_t i = 0; i < phnum; i++) {
++		const uint32_t *ph = (const uint32_t *)(eh + phoff + i * phent);
++		if (ph[0] == 1 && ph[5] > 0 && ((ph[6] >> 24) & 7U) != 2U) {
++			if (ph[3] < min_paddr) min_paddr = ph[3];
++			if ((uint64_t)ph[3] + ph[5] > max_paddr) max_paddr = (uint64_t)ph[3] + ph[5];
++		}
++	}
++	if (min_paddr == ~0ULL || max_paddr - min_paddr > mem_sz) {
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++
++	vm_offset_t meta = 0;
++	vm_size_t meta_alloc = (vm_size_t)((mdt_sz + PAGE_MASK) & ~PAGE_MASK);
++	if (kmem_alloc_contig(kernel_map, &meta, meta_alloc, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++	memcpy((void *)meta, mdt, mdt_sz);
++	sweet_dma_sync_va((const void *)meta, mdt_sz);
++	uint64_t meta_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)meta));
++	uint64_t val = 0;
++	uint64_t rc = ast_scm(AST_SCM_PAS_INIT_IMAGE, 0x82U, pas_id, meta_pa, 0, &val);
++	kmem_free(kernel_map, meta, meta_alloc);
++	if (rc != 0 || val != 0) {
++		printf("SWEET ADSP: PAS_INIT_IMAGE(%llu) failed rc=%#llx val=%#llx\n",
++		    (unsigned long long)pas_id, (unsigned long long)rc, (unsigned long long)val);
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++	rc = ast_scm(AST_SCM_PAS_MEM_SETUP, 0x3U, pas_id, mem_pa, max_paddr - min_paddr, &val);
++	if (rc != 0 || val != 0) {
++		printf("SWEET ADSP: PAS_MEM_SETUP(%llu) failed rc=%#llx val=%#llx\n",
++		    (unsigned long long)pas_id, (unsigned long long)rc, (unsigned long long)val);
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++
++	vm_offset_t reg = ml_io_map_wcomb((vm_offset_t)mem_pa, (vm_size_t)mem_sz);
++	if (!reg) {
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++	for (uint16_t i = 0; i < phnum; i++) {
++		const uint32_t *ph = (const uint32_t *)(eh + phoff + i * phent);
++		if (ph[0] != 1 || ph[5] == 0 || ((ph[6] >> 24) & 7U) == 2U) {
++			continue;
++		}
++		uint64_t dst_off = (uint64_t)ph[3] - min_paddr;
++		if ((dst_off & 7ULL) || (ph[5] & 7U) || dst_off + ph[5] > mem_sz) {
++			kfree_data(mdt, mdt_sz);
++			return false;
++		}
++		volatile uint64_t *dst = (volatile uint64_t *)(reg + dst_off);
++		uint8_t *seg = NULL;
++		size_t seg_sz = 0;
++		if (ph[4] > 0) {
++			char seg_path[128];
++			snprintf(seg_path, sizeof(seg_path), "%s/%s.b%02u", dir, stem, i);
++			void *raw = NULL;
++			if (ast_read_file(seg_path, &raw, &seg_sz, ph[4]) != 0 || seg_sz != ph[4]) {
++				kfree_data(mdt, mdt_sz);
++				return false;
++			}
++			seg = (uint8_t *)raw;
++		}
++		for (uint32_t k = 0; k < ph[5]; k += 8) {
++			uint64_t w = 0;
++			for (unsigned b = 0; b < 8 && k + b < seg_sz; b++) {
++				w |= (uint64_t)seg[k + b] << (b * 8U);
++			}
++			dst[k / 8U] = w;
++		}
++		if (seg) {
++			kfree_data(seg, seg_sz);
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	kfree_data(mdt, mdt_sz);
++
++	rc = ast_scm(AST_SCM_PAS_AUTH_RESET, 0x1U, pas_id, 0, 0, &val);
++	printf("SWEET ADSP: PAS_AUTH_AND_RESET(%llu) -> rc=%#llx val=%#llx\n",
++	    (unsigned long long)pas_id, (unsigned long long)rc, (unsigned long long)val);
++	return rc == 0 && val == 0;
++}
++
++static bool
++ast_smem_find_item(uint32_t item_id, uint32_t *off_out, uint32_t *sz_out)
++{
++	if (ast_audio_find_item_in_part((const volatile uint8_t *)adsp_st.smem,
++	    (uint32_t)AST_SMEM_SIZE, adsp_st.part_off, adsp_st.cacheline, item_id, off_out, sz_out)) {
++		return true;
++	}
++	uint32_t g_off = 0, g_sz = 0, g_cl = 0;
++	if (ast_audio_find_partition((const volatile uint8_t *)adsp_st.smem,
++	    (uint32_t)AST_SMEM_SIZE, AST_SMEM_GLOBAL_HOST, &g_off, &g_sz, &g_cl)) {
++		return ast_audio_find_item_in_part((const volatile uint8_t *)adsp_st.smem,
++		    (uint32_t)AST_SMEM_SIZE, g_off, g_cl, item_id, off_out, sz_out);
++	}
++	return false;
++}
++
++static bool
++ast_smp2p_ensure_ours(void)
++{
++	uint32_t sz = 0;
++	if (!ast_smem_find_item(ITEM_SMP2P_OURS, &adsp_st.smp2p_our_off, &sz)) {
++		if (!adsp_st.hwlock) {
++			return false;
++		}
++		uint32_t owner = ~0U;
++		for (unsigned ms = 0; ms < 1000; ms++) {
++			wr32(adsp_st.hwlock, 0U, 1U);
++			owner = rd32(adsp_st.hwlock, 0U);
++			if (owner == 1U) {
++				break;
++			}
++			delay(1000);
++		}
++		if (owner != 1U) {
++			return false;
++		}
++		uint32_t free_u = rd32(adsp_st.smem, adsp_st.part_off + 12U);
++		uint32_t free_c = rd32(adsp_st.smem, adsp_st.part_off + 16U);
++		uint32_t item_sz = ((uint32_t)sizeof(struct ast_smp2p) + 7U) & ~7U;
++		uint32_t need = 16U + item_sz;
++		if (free_u < 32U || free_u + need > free_c || free_c > adsp_st.part_size) {
++			wr32(adsp_st.hwlock, 0U, 0U);
++			return false;
++		}
++		uint32_t at = adsp_st.part_off + free_u;
++		wr32(adsp_st.smem, at + 0U, AST_SMEM_CANARY | (ITEM_SMP2P_OURS << 16));
++		wr32(adsp_st.smem, at + 4U, item_sz);
++		wr32(adsp_st.smem, at + 8U, item_sz - (uint32_t)sizeof(struct ast_smp2p));
++		wr32(adsp_st.smem, at + 12U, 0U);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		wr32(adsp_st.smem, adsp_st.part_off + 12U, free_u + need);
++		wr32(adsp_st.hwlock, 0U, 0U);
++		adsp_st.smp2p_our_off = at + 16U;
++	}
++	volatile uint8_t *p = (volatile uint8_t *)(adsp_st.smem + adsp_st.smp2p_our_off);
++	for (uint32_t i = 0; i < sizeof(struct ast_smp2p); i += 4) {
++		wr32(adsp_st.smem, adsp_st.smp2p_our_off + i, 0U);
++	}
++	wr32(adsp_st.smem, adsp_st.smp2p_our_off + 4U, SMP2P_VERSION | (SMP2P_RESTART_ACKS << 24));
++	wr32(adsp_st.smem, adsp_st.smp2p_our_off + 8U, (0U) | (2U << 16));
++	wr32(adsp_st.smem, adsp_st.smp2p_our_off + 12U, 16U | (1U << 16));
++	const char ename[16] = "master-kernel";
++	for (unsigned i = 0; i < 16; i++) {
++		p[20U + i] = (uint8_t)ename[i];
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr32(adsp_st.smem, adsp_st.smp2p_our_off + 0U, SMP2P_MAGIC);
++	return true;
++}
++
++static void
++ast_smp2p_poll(void)
++{
++	uint32_t sz = 0;
++	if (!adsp_st.smp2p_their_off &&
++	    !ast_smem_find_item(ITEM_SMP2P_THEIRS, &adsp_st.smp2p_their_off, &sz)) {
++		return;
++	}
++	if (rd32(adsp_st.smem, adsp_st.smp2p_their_off) != SMP2P_MAGIC) {
++		return;
++	}
++	uint32_t tf = rd32(adsp_st.smem, adsp_st.smp2p_their_off + 16U);
++	uint32_t of = rd32(adsp_st.smem, adsp_st.smp2p_our_off + 16U);
++	if (((tf & SMP2P_RESTART_DONE) != 0) != ((of & SMP2P_RESTART_ACK) != 0)) {
++		of = (tf & SMP2P_RESTART_DONE) ? (of | SMP2P_RESTART_ACK) : (of & ~SMP2P_RESTART_ACK);
++		wr32(adsp_st.smem, adsp_st.smp2p_our_off + 16U, of);
++		wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_LPASS << 16) | AST_IPCC_SIG_SMP2P);
++	}
++}
++
++static void
++ast_glink_send_cmd(uint16_t cmd, uint16_t p1, uint32_t p2, const void *more, uint32_t more_len)
++{
++	struct ast_glink_msg msg = { cmd, p1, p2 };
++	uint32_t head = rd32(adsp_st.smem, adsp_st.desc_off + 4U);
++	uint32_t tail = rd32(adsp_st.smem, adsp_st.desc_off + 0U);
++	uint32_t qsz = adsp_st.our_q_sz;
++	if (head >= qsz || tail >= qsz) {
++		return;
++	}
++	uint32_t room = (tail <= head) ? (qsz - head + tail) : (tail - head);
++	uint32_t tot = (uint32_t)sizeof(msg) + more_len;
++	uint32_t padded = (tot + 7U) & ~7U;
++	if (room < padded + 16U) {
++		return;
++	}
++	volatile uint8_t *q = (volatile uint8_t *)(adsp_st.smem + adsp_st.our_q_off);
++	for (uint32_t i = 0; i < padded; i++) {
++		uint8_t b = 0;
++		if (i < sizeof(msg)) b = ((const uint8_t *)&msg)[i];
++		else if (i < tot) b = ((const uint8_t *)more)[i - sizeof(msg)];
++		q[(head + i) % qsz] = b;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr32(adsp_st.smem, adsp_st.desc_off + 4U, (head + padded) % qsz);
++	wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_LPASS << 16) | AST_IPCC_SIG_GLINK);
++}
++
++static void
++ast_glink_pump(void)
++{
++	volatile uint8_t *q = (volatile uint8_t *)(adsp_st.smem + adsp_st.their_q_off);
++	uint32_t qsz = adsp_st.their_q_sz;
++	for (unsigned iter = 0; iter < 64; iter++) {
++		uint32_t head = rd32(adsp_st.smem, adsp_st.desc_off + 12U);
++		uint32_t tail = rd32(adsp_st.smem, adsp_st.desc_off + 8U);
++		if (head >= qsz || tail >= qsz) {
++			break;
++		}
++		uint32_t avail = (head >= tail) ? (head - tail) : (qsz - tail + head);
++		if (avail < 8U) {
++			break;
++		}
++		struct ast_glink_msg m;
++		for (uint32_t i = 0; i < 8; i++) ((uint8_t *)&m)[i] = q[(tail + i) % qsz];
++		uint32_t piece = 0, intent_id = 0;
++		if (m.cmd == GLINK_DATA || m.cmd == GLINK_DATA_MORE) {
++			if (avail < 16U) break;
++			uint32_t w[2];
++			for (uint32_t i = 0; i < 8; i++) ((uint8_t *)w)[i] = q[(tail + 8 + i) % qsz];
++			piece = w[0];
++			intent_id = m.p2;
++		}
++		uint64_t whole = 8ULL;
++		if (m.cmd == GLINK_OPEN) whole += m.p2;
++		else if (m.cmd == GLINK_INTENT) whole += 8ULL * m.p2;
++		else if (m.cmd == GLINK_DATA || m.cmd == GLINK_DATA_MORE) whole = 16ULL + piece;
++		uint32_t padded = (uint32_t)((whole + 7ULL) & ~7ULL);
++		if (padded > qsz || avail < padded) break;
++
++		if (m.cmd == GLINK_VERSION) {
++			ast_glink_send_cmd(GLINK_VERSION_ACK, m.p1, m.p2, NULL, 0);
++			if (!adsp_st.glink_up) {
++				adsp_st.glink_up = true;
++				ast_glink_send_cmd(GLINK_OPEN, 1U, 19U, "PMIC_RTR_ADSP_APPS", 19U);
++				ast_glink_send_cmd(GLINK_OPEN, 2U, 7U, "IPCRTR", 7U);
++				ast_glink_send_cmd(GLINK_OPEN, 3U, 10U, "adsp_apps", 10U);
++			}
++		} else if (m.cmd == GLINK_OPEN) {
++			char name[33];
++			uint32_t n = m.p2 < 32 ? m.p2 : 32;
++			for (uint32_t i = 0; i < n; i++) name[i] = (char)q[(tail + 8 + i) % qsz];
++			name[n] = '\0';
++			ast_glink_send_cmd(GLINK_OPEN_ACK, m.p1, 0, NULL, 0);
++			if (strcmp(name, "PMIC_RTR_ADSP_APPS") == 0) {
++				adsp_st.pmic_their_id = m.p1;
++				adsp_st.pmic_open = true;
++				uint32_t intents[4] = { 512, 1, 512, 2 };
++				ast_glink_send_cmd(GLINK_INTENT, 1U, 2U, intents, sizeof(intents));
++			} else if (strcmp(name, "IPCRTR") == 0) {
++				adsp_st.qrtr_their_id = m.p1;
++				adsp_st.qrtr_open = true;
++				uint32_t intents[2] = { 2048, 1 };
++				ast_glink_send_cmd(GLINK_INTENT, 2U, 1U, intents, sizeof(intents));
++			} else if (strcmp(name, "adsp_apps") == 0) {
++				adsp_st.gpr_open = true;
++			}
++		} else if (m.cmd == GLINK_INTENT && m.p2 > 0) {
++			uint32_t iw[2];
++			for (uint32_t i = 0; i < 8; i++) ((uint8_t *)iw)[i] = q[(tail + 8 + i) % qsz];
++			if (m.p1 == adsp_st.pmic_their_id) adsp_st.pmic_intent_id = iw[1];
++			else if (m.p1 == adsp_st.qrtr_their_id) adsp_st.qrtr_intent_id = iw[1];
++		} else if (m.cmd == GLINK_DATA && m.p1 == adsp_st.pmic_their_id && piece >= 24) {
++			struct ast_battmgr_msg bm;
++			for (uint32_t i = 0; i < sizeof(bm); i++) ((uint8_t *)&bm)[i] = q[(tail + 16 + i) % qsz];
++			if (bm.owner == BATTMGR_OWNER && bm.type == BATTMGR_REQ) {
++				adsp_st.batt_op = bm.opcode;
++				adsp_st.batt_prop = bm.words[0];
++				adsp_st.batt_val = bm.words[1];
++				adsp_st.batt_res = bm.words[2];
++				__atomic_add_fetch(&adsp_st.batt_answers, 1, __ATOMIC_RELEASE);
++			}
++			ast_glink_send_cmd(GLINK_DONE_REUSE, 1U, intent_id, NULL, 0);
++		} else if (m.cmd == GLINK_DATA && m.p1 == adsp_st.qrtr_their_id) {
++			ast_glink_send_cmd(GLINK_DONE_REUSE, 2U, intent_id, NULL, 0);
++		}
++		wr32(adsp_st.smem, adsp_st.desc_off + 8U, (tail + padded) % qsz);
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++}
++
++static bool
++ast_battmgr_get(uint32_t opcode, uint32_t prop, uint32_t *out)
++{
++	if (!adsp_st.pmic_open || !adsp_st.pmic_intent_id) {
++		return false;
++	}
++	struct ast_battmgr_msg q = { BATTMGR_OWNER, BATTMGR_REQ, opcode, { 0, prop, 0 } };
++	struct { uint32_t iid, rem; } hdr = { adsp_st.pmic_intent_id, 0 };
++	uint8_t buf[8 + sizeof(q)];
++	memcpy(buf, &hdr, 8);
++	memcpy(buf + 8, &q, sizeof(q));
++	uint32_t before = __atomic_load_n(&adsp_st.batt_answers, __ATOMIC_ACQUIRE);
++	ast_glink_send_cmd(GLINK_DATA, 1U, (uint32_t)sizeof(q), buf, sizeof(buf));
++	for (unsigned ms = 0; ms < 500; ms++) {
++		ast_glink_pump();
++		if (__atomic_load_n(&adsp_st.batt_answers, __ATOMIC_ACQUIRE) != before &&
++		    adsp_st.batt_op == opcode && adsp_st.batt_prop == prop) {
++			if (adsp_st.batt_res != 0) return false;
++			*out = adsp_st.batt_val;
++			return true;
++		}
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	return false;
++}
++
++static void
++ast_adsp_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	const char *fw_dir = "/private/var/db/fw/adsp";
++	for (unsigned t = 0; t < 120; t++) {
++		vfs_context_t ctx = vfs_context_kernel();
++		vnode_t vp = NULLVP;
++		if (vnode_open("/private/var/db/fw/adsp/adsp.mdt", FREAD | O_NOFOLLOW, 0,
++		    VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++			(void)vnode_close(vp, FREAD, ctx);
++			break;
++		}
++		if (vnode_open("/fw/adsp/adsp.mdt", FREAD | O_NOFOLLOW, 0,
++		    VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++			(void)vnode_close(vp, FREAD, ctx);
++			fw_dir = "/fw/adsp";
++			break;
++		}
++		delay_for_interval(500, NSEC_PER_MSEC);
++		if (t == 119) {
++			printf("SWEET ADSP: firmware adsp.mdt not found in /private/var/db/fw/adsp or /fw/adsp\n");
++			thread_terminate(current_thread());
++			return;
++		}
++	}
++
++	adsp_st.smem = ml_io_map((vm_offset_t)AST_SMEM_PA, (vm_size_t)AST_SMEM_SIZE);
++	adsp_st.aop = ml_io_map((vm_offset_t)AST_AOP_PA, 0x4000);
++	adsp_st.ipcc = ml_io_map((vm_offset_t)AST_IPCC_PA, 0x4000);
++	vm_offset_t hwl_pg = ml_io_map((vm_offset_t)(AST_TCSR_SMEM_LOCK_PA & ~PAGE_MASK), PAGE_SIZE);
++	adsp_st.hwlock = hwl_pg ? (hwl_pg + (AST_TCSR_SMEM_LOCK_PA & PAGE_MASK)) : 0;
++	if (!adsp_st.smem || !adsp_st.aop || !adsp_st.ipcc) {
++		printf("SWEET ADSP: MMIO map failed\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	if (!ast_audio_find_partition((const volatile uint8_t *)adsp_st.smem,
++	    (uint32_t)AST_SMEM_SIZE, 2U, &adsp_st.part_off, &adsp_st.part_size, &adsp_st.cacheline)) {
++		printf("SWEET ADSP: invalid SMEM partition hosts=(0,2)\n");
++		thread_terminate(current_thread());
++		return;
++	}
++
++	(void)ast_pas_load_elf32(fw_dir, "adsp_dtb", AST_PAS_ADSP_DTB, AST_ADSP_DTB_PA, AST_ADSP_DTB_SIZE);
++	(void)ast_smp2p_ensure_ours();
++	(void)ast_rpmh_vote("lcx.lvl", 384U);
++	(void)ast_rpmh_vote("lmx.lvl", 384U);
++	(void)ast_aop_send("{class: image, res: load_state, name: adsp, val: on}");
++	if (!ast_pas_load_elf32(fw_dir, "adsp", AST_PAS_ADSP, AST_ADSP_PA, AST_ADSP_SIZE)) {
++		thread_terminate(current_thread());
++		return;
++	}
++
++	for (unsigned ms = 0; ms < 10000; ms += 50) {
++		uint32_t sz = 0;
++		ast_smp2p_poll();
++		if (ast_smem_find_item(ITEM_GLINK_DESC, &adsp_st.desc_off, &sz) &&
++		    ast_smem_find_item(ITEM_GLINK_OUR_Q, &adsp_st.our_q_off, &adsp_st.our_q_sz) &&
++		    ast_smem_find_item(ITEM_GLINK_THEIR_Q, &adsp_st.their_q_off, &adsp_st.their_q_sz)) {
++			printf("SWEET ADSP: GLINK queues ready (ours=%u theirs=%u)\n",
++			    adsp_st.our_q_sz, adsp_st.their_q_sz);
++			ast_glink_send_cmd(GLINK_VERSION, 1U, 0U, NULL, 0);
++			break;
++		}
++		delay_for_interval(50, NSEC_PER_MSEC);
++	}
++
++	for (;;) {
++		ast_smp2p_poll();
++		ast_glink_pump();
++		if (adsp_st.pmic_open) {
++			uint32_t cap = 0, st = 0, volt = 0, curr = 0, usb = 0;
++			if (ast_battmgr_get(BATTMGR_BATT_GET, BATT_CAPACITY, &cap) &&
++			    ast_battmgr_get(BATTMGR_BATT_GET, BATT_VOLT_NOW, &volt) &&
++			    ast_battmgr_get(BATTMGR_BATT_GET, BATT_STATUS, &st) &&
++			    ast_battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb)) {
++				bool cv = ast_battmgr_get(BATTMGR_BATT_GET, BATT_CURR_NOW, &curr);
++				while (__atomic_exchange_n(&adsp_st.lock, 1, __ATOMIC_ACQUIRE)) {}
++				adsp_st.pct = (unsigned)((cap + 50U) / 100U);
++				if (adsp_st.pct > 100U) adsp_st.pct = 100U;
++				adsp_st.mv = (unsigned)(volt / 1000U);
++				adsp_st.ma = cv ? (int)((int32_t)curr / 1000) : 0;
++				adsp_st.ext = (usb != 0);
++				adsp_st.chg = (st == 1U);
++				adsp_st.full = (st == 4U);
++				adsp_st.cur_valid = cv;
++				adsp_st.valid = true;
++				__atomic_store_n(&adsp_st.lock, 0, __ATOMIC_RELEASE);
++				printf("SWEET ADSP: battery %u%% %u mV %d mA usb=%u st=%u\n",
++				    adsp_st.pct, adsp_st.mv, adsp_st.ma, usb, st);
++			}
++		}
++		delay_for_interval(5000, NSEC_PER_MSEC);
++	}
++}
++
++bool
++sweet_battery_asteroids_read(unsigned *percent, unsigned *mv, int *ma,
++    bool *external, bool *charging, bool *full, bool *current_valid)
++{
++	while (__atomic_exchange_n(&adsp_st.lock, 1, __ATOMIC_ACQUIRE)) {}
++	bool ok = adsp_st.valid;
++	if (ok) {
++		*percent = adsp_st.pct;
++		*mv = adsp_st.mv;
++		*ma = adsp_st.ma;
++		*external = adsp_st.ext;
++		*charging = adsp_st.chg;
++		*full = adsp_st.full;
++		*current_valid = adsp_st.cur_valid;
++	}
++	__atomic_store_n(&adsp_st.lock, 0, __ATOMIC_RELEASE);
++	return ok;
++}
++
++void
++sweet_adsp_asteroids_init(void)
++{
++	int en = 0;
++	if (!sweet_board_asteroids() || adsp_st.started) {
++		return;
++	}
++	PE_parse_boot_argn("sweetadsp", &en, sizeof(en));
++	if (en <= 0) {
++		return;
++	}
++	adsp_st.started = true;
++	thread_t th;
++	if (kernel_thread_start(ast_adsp_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++#endif
+diff --git a/bsd/dev/sweet_audio_ast_smem.h b/bsd/dev/sweet_audio_ast_smem.h
+new file mode 100644
+index 0000000..f6a1dda
+--- /dev/null
++++ b/bsd/dev/sweet_audio_ast_smem.h
+@@ -0,0 +1,150 @@
++/* Read-only SMEM partition & item validation shared by the host harness and XNU drivers.
++ * Layout: Qualcomm SMEM v12 ($TOC/$PRT, canary 0xa5a5), matching hakios-ref/drivers/board/smem.h.
++ */
++#ifndef SWEET_AUDIO_AST_SMEM_H
++#define SWEET_AUDIO_AST_SMEM_H
++#include <stdint.h>
++#include <stdbool.h>
++
++#define AST_SMEM_CANARY         0xa5a5u
++#define AST_SMEM_GLOBAL_HOST    0xfffeu
++
++static inline uint32_t
++ast_audio_smem_u32(const volatile uint8_t *p, uint32_t at)
++{
++	return (uint32_t)p[at] | (uint32_t)p[at + 1] << 8 |
++	    (uint32_t)p[at + 2] << 16 | (uint32_t)p[at + 3] << 24;
++}
++
++static inline uint16_t
++ast_audio_smem_u16(const volatile uint8_t *p, uint32_t at)
++{
++	return (uint16_t)((uint16_t)p[at] | (uint16_t)p[at + 1] << 8);
++}
++
++static inline bool
++ast_audio_smem_magic(const volatile uint8_t *p, uint32_t at, const char *magic)
++{
++	for (unsigned i = 0; i < 4; ++i) {
++		if (p[at + i] != (uint8_t)magic[i]) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* Out parameters are set only after full header/extent validation. */
++static inline bool
++ast_audio_find_partition(const volatile uint8_t *p, uint32_t len,
++    uint16_t target_host, uint32_t *out_offset, uint32_t *out_size, uint32_t *out_cacheline)
++{
++	if (!p || !out_offset || !out_size || len < 0x1000u) {
++		return false;
++	}
++	uint32_t toc = len - 0x1000u;
++	if (!ast_audio_smem_magic(p, toc, "$TOC") ||
++	    ast_audio_smem_u32(p, toc + 4) != 1) {
++		return false;
++	}
++	uint32_t count = ast_audio_smem_u32(p, toc + 8);
++	if (count == 0 || count > 64) {
++		return false;
++	}
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t entry = toc + 32 + i * 48;
++		uint16_t a = ast_audio_smem_u16(p, entry + 12);
++		uint16_t b = ast_audio_smem_u16(p, entry + 14);
++		if (target_host == AST_SMEM_GLOBAL_HOST) {
++			if (a != AST_SMEM_GLOBAL_HOST || b != AST_SMEM_GLOBAL_HOST) {
++				continue;
++			}
++		} else if (!((a == 0 && b == target_host) || (a == target_host && b == 0))) {
++			continue;
++		}
++		uint32_t at = ast_audio_smem_u32(p, entry);
++		uint32_t size = ast_audio_smem_u32(p, entry + 4);
++		if (at == 0 || size < 32 || at > toc || size > toc - at) {
++			return false;
++		}
++		if (!ast_audio_smem_magic(p, at, "$PRT") ||
++		    ast_audio_smem_u16(p, at + 4) != a ||
++		    ast_audio_smem_u16(p, at + 6) != b ||
++		    ast_audio_smem_u32(p, at + 8) != size) {
++			return false;
++		}
++		uint32_t uncached = ast_audio_smem_u32(p, at + 12);
++		uint32_t cached = ast_audio_smem_u32(p, at + 16);
++		if (uncached < 32 || cached > size || uncached > cached) {
++			return false;
++		}
++		*out_offset = at;
++		*out_size = size;
++		if (out_cacheline) {
++			*out_cacheline = ast_audio_smem_u32(p, entry + 16);
++		}
++		return true;
++	}
++	return false;
++}
++
++static inline bool
++ast_audio_find_item_in_part(const volatile uint8_t *p, uint32_t len,
++    uint32_t part_off, uint32_t cacheline, uint32_t want_item,
++    uint32_t *out_off, uint32_t *out_sz)
++{
++	if (!p || !out_off || !out_sz || part_off + 32u > len) {
++		return false;
++	}
++	uint32_t psize = ast_audio_smem_u32(p, part_off + 8);
++	uint32_t free_u = ast_audio_smem_u32(p, part_off + 12);
++	uint32_t free_c = ast_audio_smem_u32(p, part_off + 16);
++	if (psize < 32u || (uint64_t)part_off + psize > len || free_u > psize || free_c > psize) {
++		return false;
++	}
++	/* Uncached items grow upward from +32 to free_u. */
++	for (uint32_t at = 32u; at + 16u <= free_u;) {
++		uint16_t canary = ast_audio_smem_u16(p, part_off + at);
++		uint16_t item = ast_audio_smem_u16(p, part_off + at + 2);
++		uint32_t esz = ast_audio_smem_u32(p, part_off + at + 4);
++		uint16_t pad_d = ast_audio_smem_u16(p, part_off + at + 8);
++		uint16_t pad_h = ast_audio_smem_u16(p, part_off + at + 10);
++		if (canary != AST_SMEM_CANARY || esz > psize || pad_d > esz ||
++		    (uint64_t)at + 16u + pad_h + esz > free_u) {
++			break;
++		}
++		if (item == want_item) {
++			*out_off = part_off + at + 16u + pad_h;
++			*out_sz = esz - pad_d;
++			return true;
++		}
++		at += 16u + pad_h + esz;
++	}
++	/* Cached items grow downward from psize - step_back to free_c. */
++	if (cacheline == 0 || (cacheline & (cacheline - 1u))) {
++		return false;
++	}
++	uint32_t step_back = (16u + cacheline - 1u) & ~(cacheline - 1u);
++	if (psize <= step_back) {
++		return false;
++	}
++	for (uint32_t at = psize - step_back; at > free_c && at < psize;) {
++		uint16_t canary = ast_audio_smem_u16(p, part_off + at);
++		uint16_t item = ast_audio_smem_u16(p, part_off + at + 2);
++		uint32_t esz = ast_audio_smem_u32(p, part_off + at + 4);
++		uint16_t pad_d = ast_audio_smem_u16(p, part_off + at + 8);
++		if (canary != AST_SMEM_CANARY || esz > at || pad_d > esz || at - esz < free_c) {
++			break;
++		}
++		if (item == want_item) {
++			*out_off = part_off + at - esz;
++			*out_sz = esz - pad_d;
++			return true;
++		}
++		if (esz + step_back > at) {
++			break;
++		}
++		at -= esz + step_back;
++	}
++	return false;
++}
++#endif
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 09bb922..d01af90 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -80,6 +80,7 @@ extern void sweet_a810_probe(void);
+ extern void sweet_usb_asteroids_probe(void);
+ extern void sweet_wifi_asteroids_probe(void);
+ extern void sweet_audio_asteroids_probe(void);
++extern void sweet_adsp_asteroids_init(void);
+ extern void sweet_reboot_asteroids_init(void);
+ extern void beryllium_wlan_init(void);
+ extern void sweet80211_init(void);
+@@ -1330,6 +1331,7 @@ sweet_ufs_init(void)
+ 		}
+ 		sweet_wifi_asteroids_probe();
+ 		sweet_audio_asteroids_probe();
++		sweet_adsp_asteroids_init();
+ 		/* EPSS CPU frequency (sweet_cpufreq.c) */
+ 		sweet_cpufreq_max();
+ 		printf("SWEET UFS: Nothing Phone (3a): no SM7150/SDM845 drivers (USB, charger, GPU, Wi-Fi)\n");
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index f1adeaa..2bc225c 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -13,9 +13,11 @@
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
+ #include "../../../bsd/dev/sweet_board.h"
+-/* bsd/dev/sweet_spmi.c */
++/* bsd/dev/sweet_spmi.c & bsd/dev/sweet_adsp_asteroids.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" bool sweet_battery_asteroids_read(unsigned *percent, unsigned *mv, int *ma,
++    bool *external, bool *charging, bool *full, bool *current_valid);
+ 
+ /*
+  * Last published state of charge and charge current (positive = charging), for the framebuffer's on-screen
+@@ -347,6 +349,17 @@ SweetBattery::pollBeryllium(void)
+ void
+ SweetBattery::poll(void)
+ {
++	if (sweet_board_asteroids()) {
++		unsigned pct = 100, mv = 4200;
++		int ma = 0;
++		bool ext = true, chg = false, full = false, currentValid = false;
++		if (fReal && sweet_battery_asteroids_read(&pct, &mv, &ma, &ext, &chg, &full, &currentValid)) {
++			publish(full ? 100 : pct, mv, ma, ext, ext, chg, full, true, currentValid);
++			return;
++		}
++		publish(100, 4200, 0, true, true, false, true, false, false);
++		return;
++	}
+ 	if (fReal && sweet_board_beryllium()) {
+ 		pollBeryllium();
+ 		return;
+@@ -407,10 +420,12 @@ SweetBattery::start(IOService *provider)
+ 	if (!IOPMPowerSource::start(provider)) {
+ 		return false;
+ 	}
+-	int real = 0;
++	int real = 0, ast_adsp = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+-	/* sweet_spmi.c is the SM7150/SDM845 arbiter (v5): not the Nothing Phone (3a)'s (v7) */
+-	fReal = real == 1 && !sweet_board_asteroids() && sweet_spmi_init() == 0;
++	(void)PE_parse_boot_argn("sweetadsp", &ast_adsp, sizeof(ast_adsp));
++	/* sweet_spmi.c is SM7150/SDM845 arbiter (v5); Nothing Phone (3a) uses PMIC GLINK via ADSP */
++	fReal = sweet_board_asteroids() ? (real == 1 || ast_adsp > 0) :
++	    (real == 1 && sweet_spmi_init() == 0);
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {
