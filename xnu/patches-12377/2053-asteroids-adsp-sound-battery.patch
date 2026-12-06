@@ -11,10 +11,10 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/sweet_reboot.c			standard
 diff --git a/bsd/dev/sweet_adsp_asteroids.c b/bsd/dev/sweet_adsp_asteroids.c
 new file mode 100644
-index 0000000..c64fbef
+index 0000000..e689f4f
 --- /dev/null
 +++ b/bsd/dev/sweet_adsp_asteroids.c
-@@ -0,0 +1,958 @@
+@@ -0,0 +1,1012 @@
 +/*
 + * Nothing Phone (3a) "asteroids" (SM7635 volcano): ADSP bring-up + PMIC GLINK Battery + SSC ALS + Audio probe.
 + * Boot-arg: sweetadsp=1 (off by default). Firmware path: /private/var/db/fw/adsp/ (or /fw/adsp/).
@@ -127,6 +127,7 @@ index 0000000..c64fbef
 +#define GLINK_DATA              9U
 +#define GLINK_CLOSE_ACK         11U
 +#define GLINK_DATA_MORE         12U
++#define GLINK_READ_NOTIFY       13U
 +#define GLINK_DONE_REUSE        14U
 +#define GLINK_SIGNALS           15U
 +
@@ -178,9 +179,11 @@ index 0000000..c64fbef
 +	uint32_t desc_off, our_q_off, their_q_off;
 +	uint32_t our_q_sz, their_q_sz;
 +	bool glink_up;
-+	bool pmic_open, qrtr_open, gpr_open;
-+	uint32_t pmic_their_id, pmic_intent_id;
++	bool pmic_open, pmic_acked, pmic_req_sent, pmic_intent_busy;
++	bool qrtr_open, gpr_open;
++	uint32_t pmic_their_id, pmic_intent_id, pmic_intent_sz;
 +	uint32_t qrtr_their_id, qrtr_intent_id;
++	uint32_t our_next_intent;
 +	volatile uint32_t batt_answers;
 +	uint32_t batt_op, batt_prop, batt_val, batt_res;
 +	uint32_t lock;
@@ -741,9 +744,10 @@ index 0000000..c64fbef
 +
 +		if (m.cmd == GLINK_VERSION) {
 +			printf("SWEET ADSP: RX GLINK_VERSION p1=%u p2=%#x\n", m.p1, m.p2);
-+			ast_glink_send_cmd(GLINK_VERSION_ACK, m.p1, m.p2, NULL, 0);
++			ast_glink_send_cmd(GLINK_VERSION_ACK, m.p1, m.p2 & 1U, NULL, 0);
 +			if (!adsp_st.glink_up) {
 +				adsp_st.glink_up = true;
++				adsp_st.our_next_intent = 10U;
 +				ast_glink_send_cmd(GLINK_OPEN, 1U, 19U, "PMIC_RTR_ADSP_APPS", 19U);
 +				ast_glink_send_cmd(GLINK_OPEN, 2U, 7U, "IPCRTR", 7U);
 +				ast_glink_send_cmd(GLINK_OPEN, 3U, 10U, "adsp_apps", 10U);
@@ -763,16 +767,54 @@ index 0000000..c64fbef
 +			} else if (strcmp(name, "IPCRTR") == 0) {
 +				adsp_st.qrtr_their_id = m.p1;
 +				adsp_st.qrtr_open = true;
-+				uint32_t intents[2] = { 2048, 1 };
++				uint32_t intents[2] = { 2048, 3 };
 +				ast_glink_send_cmd(GLINK_INTENT, 2U, 1U, intents, sizeof(intents));
 +			} else if (strcmp(name, "adsp_apps") == 0) {
 +				adsp_st.gpr_open = true;
 +			}
++		} else if (m.cmd == GLINK_OPEN_ACK) {
++			if (m.p1 == 1U) {
++				adsp_st.pmic_acked = true;
++			}
++		} else if (m.cmd == GLINK_INTENT_REQ_ACK) {
++			if (m.p1 == adsp_st.pmic_their_id) {
++				printf("SWEET ADSP: PMIC INTENT_REQ_ACK granted=%u\n", m.p2);
++			}
 +		} else if (m.cmd == GLINK_INTENT && m.p2 > 0) {
-+			uint32_t iw[2];
-+			for (uint32_t i = 0; i < 8; i++) ((uint8_t *)iw)[i] = q[(tail + 8 + i) % qsz];
-+			if (m.p1 == adsp_st.pmic_their_id) adsp_st.pmic_intent_id = iw[1];
-+			else if (m.p1 == adsp_st.qrtr_their_id) adsp_st.qrtr_intent_id = iw[1];
++			for (uint32_t i = 0; i < m.p2; i++) {
++				uint32_t iw[2];
++				for (uint32_t b = 0; b < 8; b++) {
++					((uint8_t *)iw)[b] = q[(tail + 8 + i * 8 + b) % qsz];
++				}
++				if (m.p1 == adsp_st.pmic_their_id && iw[0] >= sizeof(struct ast_battmgr_msg)) {
++					adsp_st.pmic_intent_sz = iw[0];
++					adsp_st.pmic_intent_id = iw[1];
++					adsp_st.pmic_intent_busy = false;
++					printf("SWEET ADSP: PMIC intent ready id=%u sz=%u\n", iw[1], iw[0]);
++				} else if (m.p1 == adsp_st.qrtr_their_id && !adsp_st.qrtr_intent_id) {
++					adsp_st.qrtr_intent_id = iw[1];
++				}
++			}
++		} else if (m.cmd == GLINK_INTENT_REQ) {
++			uint32_t our_ch = (m.p1 == adsp_st.pmic_their_id) ? 1U :
++			    (m.p1 == adsp_st.qrtr_their_id) ? 2U : 0U;
++			if (our_ch && m.p2 > 0 && m.p2 <= 0x10000U) {
++				uint32_t iw[2] = { m.p2, ++adsp_st.our_next_intent };
++				ast_glink_send_cmd(GLINK_INTENT_REQ_ACK, our_ch, 1U, NULL, 0);
++				ast_glink_send_cmd(GLINK_INTENT, our_ch, 1U, iw, sizeof(iw));
++			} else if (our_ch) {
++				ast_glink_send_cmd(GLINK_INTENT_REQ_ACK, our_ch, 0U, NULL, 0);
++			}
++		} else if (m.cmd == GLINK_DONE || m.cmd == GLINK_DONE_REUSE) {
++			if (m.p1 == adsp_st.pmic_their_id && m.p2 == adsp_st.pmic_intent_id) {
++				adsp_st.pmic_intent_busy = false;
++				if (m.cmd == GLINK_DONE) {
++					adsp_st.pmic_intent_id = 0;
++					adsp_st.pmic_req_sent = false;
++				}
++			}
++		} else if (m.cmd == GLINK_READ_NOTIFY) {
++			wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_LPASS << 16) | AST_IPCC_SIG_GLINK);
 +		} else if (m.cmd == GLINK_DATA && m.p1 == adsp_st.pmic_their_id && piece >= 24) {
 +			struct ast_battmgr_msg bm;
 +			for (uint32_t i = 0; i < sizeof(bm); i++) ((uint8_t *)&bm)[i] = q[(tail + 16 + i) % qsz];
@@ -795,16 +837,28 @@ index 0000000..c64fbef
 +static bool
 +ast_battmgr_get(uint32_t opcode, uint32_t prop, uint32_t *out)
 +{
-+	if (!adsp_st.pmic_open || !adsp_st.pmic_intent_id) {
++	if (!adsp_st.pmic_open || !adsp_st.pmic_acked) {
++		return false;
++	}
++	if (!adsp_st.pmic_intent_id && !adsp_st.pmic_req_sent) {
++		adsp_st.pmic_req_sent = true;
++		ast_glink_send_cmd(GLINK_INTENT_REQ, 1U, 256U, NULL, 0);
++	}
++	for (unsigned ms = 0; ms < 500 && (!adsp_st.pmic_intent_id || adsp_st.pmic_intent_busy); ms++) {
++		ast_glink_pump();
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	if (!adsp_st.pmic_intent_id || adsp_st.pmic_intent_busy) {
 +		return false;
 +	}
 +	struct ast_battmgr_msg q = { BATTMGR_OWNER, BATTMGR_REQ, opcode, { 0, prop, 0 } };
-+	struct { uint32_t iid, rem; } hdr = { adsp_st.pmic_intent_id, 0 };
++	struct { uint32_t size, rem; } hdr = { (uint32_t)sizeof(q), 0U };
 +	uint8_t buf[8 + sizeof(q)];
 +	memcpy(buf, &hdr, 8);
 +	memcpy(buf + 8, &q, sizeof(q));
 +	uint32_t before = __atomic_load_n(&adsp_st.batt_answers, __ATOMIC_ACQUIRE);
-+	ast_glink_send_cmd(GLINK_DATA, 1U, (uint32_t)sizeof(q), buf, sizeof(buf));
++	adsp_st.pmic_intent_busy = true;
++	ast_glink_send_cmd(GLINK_DATA, 1U, adsp_st.pmic_intent_id, buf, sizeof(buf));
 +	for (unsigned ms = 0; ms < 500; ms++) {
 +		ast_glink_pump();
 +		if (__atomic_load_n(&adsp_st.batt_answers, __ATOMIC_ACQUIRE) != before &&
@@ -891,7 +945,7 @@ index 0000000..c64fbef
 +		    ast_smem_find_item(ITEM_GLINK_THEIR_Q, &adsp_st.their_q_off, &adsp_st.their_q_sz)) {
 +			printf("SWEET ADSP: GLINK queues ready at %u ms (ours=%u theirs=%u)\n",
 +			    ms, adsp_st.our_q_sz, adsp_st.their_q_sz);
-+			ast_glink_send_cmd(GLINK_VERSION, 1U, 0U, NULL, 0);
++			ast_glink_send_cmd(GLINK_VERSION, 1U, 1U, NULL, 0);
 +			glink_found = true;
 +			break;
 +		}
@@ -932,7 +986,7 @@ index 0000000..c64fbef
 +				    adsp_st.pct, adsp_st.mv, adsp_st.ma, usb, st);
 +			}
 +		}
-+		delay_for_interval(5000, NSEC_PER_MSEC);
++		delay_for_interval(adsp_st.valid ? 5000 : 100, NSEC_PER_MSEC);
 +	}
 +}
 +
