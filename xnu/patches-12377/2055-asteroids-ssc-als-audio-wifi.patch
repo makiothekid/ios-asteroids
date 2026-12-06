@@ -1,0 +1,2537 @@
+diff --git a/bsd/dev/sweet_adsp_asteroids.c b/bsd/dev/sweet_adsp_asteroids.c
+index e689f4f..fba0711 100644
+--- a/bsd/dev/sweet_adsp_asteroids.c
++++ b/bsd/dev/sweet_adsp_asteroids.c
+@@ -21,6 +21,7 @@
+ #include <sys/vnode.h>
+ #include <sys/kauth.h>
+ #include <sys/uio.h>
++#include <sys/sysctl.h>
+ #include <kern/clock.h>
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
+@@ -154,6 +155,63 @@ struct ast_battmgr_msg {
+ 	uint32_t words[3];
+ };
+ 
++#define AST_TX_INTENTS_MAX 16U
++#define AST_RX_BUF_MAX     8192U
++#define AST_CH_PMIC        1U
++#define AST_CH_QRTR        2U
++#define AST_CH_GPR         3U
++#define AST_CH_FASTRPC     4U
++
++#define QRTR_HDR_VER1      1U
++#define QRTR_DATA          1U
++#define QRTR_HELLO         2U
++#define QRTR_BYE           3U
++#define QRTR_NEW_SERVER    4U
++#define QRTR_DEL_SERVER    5U
++#define QRTR_DEL_CLIENT    6U
++#define QRTR_RESUME_TX     7U
++#define QRTR_NEW_LOOKUP    10U
++#define QRTR_US            1U
++#define QRTR_CONTROL       0xfffffffeu
++#define QRTR_PORT_SSC      0x4001U
++
++#define QMI_SSC_SVC        400U
++#define SSC_CTRL_REQ       0x20U
++#define SSC_RPT_SMALL      0x21U
++#define SSC_RPT_LARGE      0x22U
++#define SSC_LOOKUP_ID      0xababababababababULL
++#define SSC_MSG_ATTR       1U
++#define SSC_MSG_DISABLE    10U
++#define SSC_MSG_LOOKUP     512U
++#define SSC_MSG_ON_CHANGE  514U
++#define SSC_EVT_ATTR       128U
++#define SSC_EVT_LOOKUP     768U
++#define SSC_EVT_SAMPLE     1025U
++
++typedef void (*ast_gpr_rx_fn)(const void *data, uint32_t len);
++
++struct ast_tx_intent {
++	uint32_t id;
++	uint32_t sz;
++	bool busy;
++};
++
++struct ast_qrtr_hdr {
++	uint32_t ver;
++	uint32_t type;
++	uint32_t src_node;
++	uint32_t src_port;
++	uint32_t confirm_rx;
++	uint32_t size;
++	uint32_t dst_node;
++	uint32_t dst_port;
++};
++
++struct ast_qrtr_ctrl {
++	uint32_t cmd;
++	uint32_t w[4];
++};
++
+ static struct {
+ 	bool started;
+ 	vm_offset_t smem, aop, ipcc, hwlock;
+@@ -163,9 +221,14 @@ static struct {
+ 	uint32_t our_q_sz, their_q_sz;
+ 	bool glink_up;
+ 	bool pmic_open, pmic_acked, pmic_req_sent, pmic_intent_busy;
+-	bool qrtr_open, gpr_open;
++	bool qrtr_open, qrtr_acked;
++	bool gpr_open, gpr_acked, gpr_req_sent;
++	bool frpc_open, frpc_acked, frpc_req_sent;
+ 	uint32_t pmic_their_id, pmic_intent_id, pmic_intent_sz;
+ 	uint32_t qrtr_their_id, qrtr_intent_id;
++	uint32_t gpr_their_id, frpc_their_id;
++	struct ast_tx_intent tx[5][AST_TX_INTENTS_MAX];
++	bool tx_req_sent[5];
+ 	uint32_t our_next_intent;
+ 	volatile uint32_t batt_answers;
+ 	uint32_t batt_op, batt_prop, batt_val, batt_res;
+@@ -174,6 +237,20 @@ static struct {
+ 	unsigned pct, mv;
+ 	int ma;
+ 	bool ext, chg, full, cur_valid;
++	/* QRTR & SSC ALS state */
++	uint32_t qrtr_peer;
++	bool qrtr_hello_sent;
++	bool ssc_up;
++	uint32_t ssc_node, ssc_port;
++	int als_en;
++	bool als_lookup_sent, als_found, als_attr_sent, als_streaming;
++	uint64_t als_low, als_high;
++	uint16_t qmi_txn;
++	uint32_t als_samples, als_reports, als_last_mlux, qrtr_rx_cnt;
++	uint32_t frpc_rx_cnt;
++	ast_gpr_rx_fn gpr_rx;
++	uint8_t rx_stage[5][AST_RX_BUF_MAX];
++	uint32_t rx_len[5];
+ } adsp_st;
+ 
+ static inline uint32_t
+@@ -693,6 +770,609 @@ ast_glink_send_cmd(uint16_t cmd, uint16_t p1, uint32_t p2, const void *more, uin
+ 	wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_LPASS << 16) | AST_IPCC_SIG_GLINK);
+ }
+ 
++static inline void
++ast_put_le16(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)(v & 0xffU);
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static inline void
++ast_put_le32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v & 0xffU);
++	p[1] = (uint8_t)((v >> 8) & 0xffU);
++	p[2] = (uint8_t)((v >> 16) & 0xffU);
++	p[3] = (uint8_t)((v >> 24) & 0xffU);
++}
++
++static inline void
++ast_put_le64(uint8_t *p, uint64_t v)
++{
++	ast_put_le32(p, (uint32_t)(v & 0xffffffffULL));
++	ast_put_le32(p + 4, (uint32_t)(v >> 32));
++}
++
++static inline uint16_t
++ast_get_le16(const uint8_t *p)
++{
++	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++
++static inline uint32_t
++ast_get_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static inline uint64_t
++ast_get_le64(const uint8_t *p)
++{
++	return (uint64_t)ast_get_le32(p) | ((uint64_t)ast_get_le32(p + 4) << 32);
++}
++
++static void ast_glink_pump(void);
++
++static uint32_t
++ast_ch_from_their_id(uint32_t their_id)
++{
++	if (adsp_st.pmic_open && their_id == adsp_st.pmic_their_id) return AST_CH_PMIC;
++	if (adsp_st.qrtr_open && their_id == adsp_st.qrtr_their_id) return AST_CH_QRTR;
++	if (adsp_st.gpr_open && their_id == adsp_st.gpr_their_id) return AST_CH_GPR;
++	if (adsp_st.frpc_open && their_id == adsp_st.frpc_their_id) return AST_CH_FASTRPC;
++	return 0U;
++}
++
++static bool
++ast_ch_is_open(uint32_t our_ch)
++{
++	switch (our_ch) {
++	case AST_CH_PMIC:    return adsp_st.pmic_open && adsp_st.pmic_acked;
++	case AST_CH_QRTR:    return adsp_st.qrtr_open && adsp_st.qrtr_acked;
++	case AST_CH_GPR:     return adsp_st.gpr_open && adsp_st.gpr_acked;
++	case AST_CH_FASTRPC: return adsp_st.frpc_open && adsp_st.frpc_acked;
++	default: return false;
++	}
++}
++
++static int
++ast_glink_try_send_data(uint32_t our_ch, const void *data, uint32_t len)
++{
++	if (our_ch >= 5U || !ast_ch_is_open(our_ch) || len == 0 || len > AST_RX_BUF_MAX) {
++		return ENXIO;
++	}
++	int slot = -1;
++	for (unsigned i = 0; i < AST_TX_INTENTS_MAX; i++) {
++		if (adsp_st.tx[our_ch][i].id != 0 && !adsp_st.tx[our_ch][i].busy &&
++		    adsp_st.tx[our_ch][i].sz >= len) {
++			slot = (int)i;
++			break;
++		}
++	}
++	if (slot < 0) {
++		if (!adsp_st.tx_req_sent[our_ch]) {
++			uint32_t want = len < 512U ? 512U : len;
++			adsp_st.tx_req_sent[our_ch] = true;
++			ast_glink_send_cmd(GLINK_INTENT_REQ, (uint16_t)our_ch, want, NULL, 0);
++		}
++		return EAGAIN;
++	}
++	uint32_t iid = adsp_st.tx[our_ch][slot].id;
++	uint8_t *buf = kalloc_data(8U + len, Z_WAITOK);
++	if (!buf) {
++		return ENOMEM;
++	}
++	ast_put_le32(buf + 0, len);
++	ast_put_le32(buf + 4, 0U);
++	memcpy(buf + 8, data, len);
++	adsp_st.tx[our_ch][slot].busy = true;
++	ast_glink_send_cmd(GLINK_DATA, (uint16_t)our_ch, iid, buf, 8U + len);
++	kfree_data(buf, 8U + len);
++	return 0;
++}
++
++static int
++ast_glink_send_data(uint32_t our_ch, const void *data, uint32_t len)
++{
++	for (unsigned tries = 0; tries < 40; tries++) {
++		int err = ast_glink_try_send_data(our_ch, data, len);
++		if (err != EAGAIN) {
++			return err;
++		}
++		delay_for_interval(2, NSEC_PER_MSEC);
++		ast_glink_pump();
++	}
++	return ETIMEDOUT;
++}
++
++static int
++ast_qrtr_send(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port,
++    const void *data, uint32_t len, bool nonblocking)
++{
++	if (len == 0 || len > AST_RX_BUF_MAX - 64U) {
++		return EMSGSIZE;
++	}
++	uint32_t padded = (len + 3U) & ~3U;
++	uint32_t tot = (uint32_t)sizeof(struct ast_qrtr_hdr) + padded;
++	uint8_t *pkt = kalloc_data(tot, Z_WAITOK | Z_ZERO);
++	if (!pkt) {
++		return ENOMEM;
++	}
++	struct ast_qrtr_hdr *h = (struct ast_qrtr_hdr *)pkt;
++	h->ver = QRTR_HDR_VER1;
++	h->type = type;
++	h->src_node = QRTR_US;
++	h->src_port = from_port;
++	h->confirm_rx = 0;
++	h->size = len;
++	h->dst_node = to_node;
++	h->dst_port = to_port;
++	memcpy(pkt + sizeof(*h), data, len);
++	int err = nonblocking ? ast_glink_try_send_data(AST_CH_QRTR, pkt, tot)
++	                      : ast_glink_send_data(AST_CH_QRTR, pkt, tot);
++	kfree_data(pkt, tot);
++	return err;
++}
++
++/* Unsigned protobuf varint / field decoder (adapted cleanly from hakios ssc.c). */
++struct ast_pb {
++	const uint8_t *p, *end;
++};
++
++static bool
++ast_pb_varint(struct ast_pb *r, uint64_t *out)
++{
++	uint64_t v = 0;
++	for (unsigned s = 0; s < 64 && r->p < r->end; s += 7) {
++		uint8_t b = *r->p++;
++		v |= (uint64_t)(b & 0x7fU) << s;
++		if ((b & 0x80U) == 0) {
++			*out = v;
++			return true;
++		}
++	}
++	r->p = r->end;
++	return false;
++}
++
++static bool
++ast_pb_field(struct ast_pb *r, unsigned *field, unsigned *wire,
++    uint64_t *val, const uint8_t **bytes, size_t *len)
++{
++	uint64_t tag = 0;
++	if (r->p >= r->end || !ast_pb_varint(r, &tag)) {
++		return false;
++	}
++	*field = (unsigned)(tag >> 3);
++	*wire = (unsigned)(tag & 7U);
++	*val = 0;
++	*bytes = NULL;
++	*len = 0;
++	switch (*wire) {
++	case 0:
++		return ast_pb_varint(r, val);
++	case 1:
++		if ((size_t)(r->end - r->p) < 8U) { r->p = r->end; return false; }
++		*val = ast_get_le64(r->p);
++		r->p += 8U;
++		return true;
++	case 2: {
++		uint64_t n = 0;
++		if (!ast_pb_varint(r, &n) || n > (uint64_t)(r->end - r->p)) {
++			r->p = r->end;
++			return false;
++		}
++		*bytes = r->p;
++		*len = (size_t)n;
++		r->p += n;
++		return true;
++	}
++	case 5:
++		if ((size_t)(r->end - r->p) < 4U) { r->p = r->end; return false; }
++		*val = ast_get_le32(r->p);
++		r->p += 4U;
++		return true;
++	default:
++		r->p = r->end;
++		return false;
++	}
++}
++
++static bool
++ast_pb_sensor_id(const uint8_t *data, size_t len, uint64_t *low, uint64_t *high)
++{
++	struct ast_pb r = { data, data + len };
++	unsigned f, w;
++	uint64_t v = 0, lo = 0, hi = 0;
++	const uint8_t *b = NULL;
++	size_t n = 0;
++	bool got_lo = false, got_hi = false;
++	while (ast_pb_field(&r, &f, &w, &v, &b, &n)) {
++		if (f == 1 && w == 1) { lo = v; got_lo = true; }
++		else if (f == 2 && w == 1) { hi = v; got_hi = true; }
++	}
++	if (got_lo && got_hi) {
++		*low = lo;
++		*high = hi;
++		return true;
++	}
++	return false;
++}
++
++static uint32_t
++ast_float_bits_to_millilux(uint32_t bits)
++{
++	if ((bits >> 31) != 0) {
++		return 0U;
++	}
++	uint32_t exp_raw = (bits >> 23) & 0xffU;
++	if (exp_raw == 0xffU) {
++		return 0xffffffffU;
++	}
++	if (exp_raw == 0U) {
++		return 0U;
++	}
++	int exp = (int)exp_raw - 127;
++	uint64_t num = ((uint64_t)(bits & 0x7fffffU) | 0x800000ULL) * 1000ULL;
++	int shift = exp - 23;
++	if (shift >= 0) {
++		if (shift >= 32) return 0xffffffffU;
++		num <<= shift;
++	} else {
++		int rsh = -shift;
++		if (rsh >= 64) return 0U;
++		num >>= rsh;
++	}
++	return (num > 0xffffffffULL) ? 0xffffffffU : (uint32_t)num;
++}
++
++static uint32_t
++ast_pb_put_varint(uint8_t *out, uint64_t v)
++{
++	uint32_t i = 0;
++	do {
++		uint8_t b = (uint8_t)(v & 0x7fU);
++		v >>= 7;
++		if (v != 0) b |= 0x80U;
++		out[i++] = b;
++	} while (v != 0 && i < 10U);
++	return i;
++}
++
++static void
++ast_ssc_send_req(uint64_t low, uint64_t high, uint32_t msg_id, const uint8_t *body, uint32_t body_len)
++{
++	if (!adsp_st.ssc_up) {
++		return;
++	}
++	uint8_t pb[192], qmi[224];
++	uint32_t p = 0;
++	/* field 1: sensor_id { 1 fixed64 low, 2 fixed64 high } (18 bytes) */
++	pb[p++] = 0x0aU;
++	pb[p++] = 18U;
++	pb[p++] = 0x09U;
++	ast_put_le64(pb + p, low);
++	p += 8U;
++	pb[p++] = 0x11U;
++	ast_put_le64(pb + p, high);
++	p += 8U;
++	/* field 2: msg_id (fixed32) */
++	pb[p++] = 0x15U;
++	ast_put_le32(pb + p, msg_id);
++	p += 4U;
++	/* field 3: suspend_config { 1 proc=1(AP), 2 mode=0(wakeup) } */
++	pb[p++] = 0x1aU;
++	pb[p++] = 4U;
++	pb[p++] = 0x08U;
++	pb[p++] = 0x01U;
++	pb[p++] = 0x10U;
++	pb[p++] = 0x00U;
++	/* field 4: client_request payload (tag 0x22) -> field 2 inside (tag 0x12) */
++	if (body != NULL && body_len > 0U) {
++		uint8_t lbuf[10];
++		uint32_t ln = ast_pb_put_varint(lbuf, body_len);
++		uint32_t wrap_len = 1U + ln + body_len;
++		pb[p++] = 0x22U;
++		p += ast_pb_put_varint(pb + p, wrap_len);
++		pb[p++] = 0x12U;
++		memcpy(pb + p, lbuf, ln);
++		p += ln;
++		memcpy(pb + p, body, body_len);
++		p += body_len;
++	} else {
++		pb[p++] = 0x22U;
++		pb[p++] = 0x00U;
++	}
++
++	uint16_t tlv1_len = (uint16_t)(2U + p);
++	uint16_t msg_len = (uint16_t)((3U + tlv1_len) + (3U + 1U));
++	uint32_t q = 0;
++	qmi[q++] = 0x00U; /* request */
++	ast_put_le16(qmi + q, ++adsp_st.qmi_txn);
++	q += 2U;
++	ast_put_le16(qmi + q, SSC_CTRL_REQ);
++	q += 2U;
++	ast_put_le16(qmi + q, msg_len);
++	q += 2U;
++	/* TLV 0x01: u16 count + proto */
++	qmi[q++] = 0x01U;
++	ast_put_le16(qmi + q, tlv1_len);
++	q += 2U;
++	ast_put_le16(qmi + q, (uint16_t)p);
++	q += 2U;
++	memcpy(qmi + q, pb, p);
++	q += p;
++	/* TLV 0x10: report type = 1 (large) */
++	qmi[q++] = 0x10U;
++	ast_put_le16(qmi + q, 1U);
++	q += 2U;
++	qmi[q++] = 1U;
++
++	(void)ast_qrtr_send(QRTR_DATA, QRTR_PORT_SSC, adsp_st.ssc_node, adsp_st.ssc_port,
++	    qmi, q, false);
++}
++
++static void
++ast_ssc_lookup_als(void)
++{
++	static const char dtype[] = "ambient_light";
++	uint8_t body[32];
++	uint32_t b = 0;
++	body[b++] = 0x0aU; /* 1: data_type */
++	body[b++] = (uint8_t)(sizeof(dtype) - 1U);
++	memcpy(body + b, dtype, sizeof(dtype) - 1U);
++	b += (uint32_t)(sizeof(dtype) - 1U);
++	body[b++] = 0x10U; /* 2: updates_only = false */
++	body[b++] = 0x00U;
++	body[b++] = 0x18U; /* 3: default_only = true */
++	body[b++] = 0x01U;
++	ast_ssc_send_req(SSC_LOOKUP_ID, SSC_LOOKUP_ID, SSC_MSG_LOOKUP, body, b);
++}
++
++static void
++ast_ssc_report(const uint8_t *data, size_t len)
++{
++	struct ast_pb r = { data, data + len };
++	unsigned f, w;
++	uint64_t v = 0, lo = 0, hi = 0;
++	const uint8_t *b = NULL;
++	size_t n = 0;
++	bool have_id = false;
++
++	while (ast_pb_field(&r, &f, &w, &v, &b, &n)) {
++		if (f == 1 && w == 2) {
++			have_id = ast_pb_sensor_id(b, n, &lo, &hi);
++		} else if (f == 2 && w == 2 && have_id) {
++			struct ast_pb ev = { b, b + n };
++			unsigned ef, ew;
++			uint64_t evv = 0, msg = ~0ULL;
++			const uint8_t *eb = NULL, *body = NULL;
++			size_t en = 0, body_len = 0;
++			while (ast_pb_field(&ev, &ef, &ew, &evv, &eb, &en)) {
++				if (ef == 1 && ew == 5) msg = evv;
++				else if (ef == 3 && ew == 2) { body = eb; body_len = en; }
++			}
++			if (!body) continue;
++			if (lo == SSC_LOOKUP_ID && hi == SSC_LOOKUP_ID && msg == SSC_EVT_LOOKUP) {
++				struct ast_pb lr = { body, body + body_len };
++				unsigned lf, lw;
++				uint64_t lv = 0, slo = 0, shi = 0;
++				const uint8_t *lb = NULL;
++				size_t ln = 0;
++				char ltype[32] = "";
++				while (ast_pb_field(&lr, &lf, &lw, &lv, &lb, &ln)) {
++					if (lf == 1 && lw == 2) {
++						size_t k = ln < sizeof(ltype) - 1 ? ln : sizeof(ltype) - 1;
++						memcpy(ltype, lb, k);
++						ltype[k] = '\0';
++					} else if (lf == 2 && lw == 2 && !adsp_st.als_found) {
++						if (ast_pb_sensor_id(lb, ln, &slo, &shi)) {
++							adsp_st.als_low = slo;
++							adsp_st.als_high = shi;
++							adsp_st.als_found = true;
++							printf("SWEET ADSP: SSC '%s' suid %#llx:%#llx\n",
++							    ltype[0] ? ltype : "ambient_light", slo, shi);
++						}
++					}
++				}
++			} else if (adsp_st.als_found && lo == adsp_st.als_low && hi == adsp_st.als_high &&
++			    msg == SSC_EVT_SAMPLE) {
++				struct ast_pb sr = { body, body + body_len };
++				unsigned sf, sw;
++				uint64_t sv = 0;
++				const uint8_t *sb = NULL;
++				size_t sn = 0;
++				uint32_t raw_bits = 0;
++				bool got = false;
++				while (ast_pb_field(&sr, &sf, &sw, &sv, &sb, &sn)) {
++					if (sf == 1 && sw == 5 && !got) {
++						raw_bits = (uint32_t)sv;
++						got = true;
++					} else if (sf == 1 && sw == 2 && sn >= 4U && !got) {
++						raw_bits = ast_get_le32(sb);
++						got = true;
++					}
++				}
++				if (got) {
++					uint32_t mlux = ast_float_bits_to_millilux(raw_bits);
++					adsp_st.als_samples++;
++					adsp_st.als_last_mlux = mlux;
++					if (adsp_st.als_samples <= 3U) {
++						printf("SWEET ADSP: ALS sample %u: %u.%03u lux\n",
++						    adsp_st.als_samples, mlux / 1000U, mlux % 1000U);
++					}
++					sweet_panel_als_report(mlux);
++				}
++			}
++		}
++	}
++}
++
++static void
++ast_ssc_rx(const uint8_t *data, uint32_t len)
++{
++	if (len < 7U) {
++		return;
++	}
++	uint8_t flags = data[0];
++	uint16_t msg_id = ast_get_le16(data + 3);
++	uint16_t msg_len = ast_get_le16(data + 5);
++	if ((uint32_t)7U + msg_len > len) {
++		msg_len = (uint16_t)(len - 7U);
++	}
++	if ((flags == 0x04U || flags == 0x02U) && (msg_id == SSC_RPT_SMALL || msg_id == SSC_RPT_LARGE)) {
++		uint32_t off = 7U, end = 7U + msg_len;
++		while (off + 3U <= end) {
++			uint8_t t = data[off];
++			uint16_t tl = ast_get_le16(data + off + 1U);
++			off += 3U;
++			if (off + tl > end) break;
++			if (t == 0x02U && tl >= 2U) {
++				uint16_t plen = ast_get_le16(data + off);
++				if ((uint32_t)2U + plen <= tl) {
++					adsp_st.als_reports++;
++					ast_ssc_report(data + off + 2U, plen);
++				}
++			}
++			off += tl;
++		}
++	}
++}
++
++static void
++ast_qrtr_input(const uint8_t *data, uint32_t len)
++{
++	if (len < 16U) {
++		return;
++	}
++	uint32_t ver = ast_get_le32(data);
++	uint32_t type = 0, src_node = 0, src_port = 0, confirm = 0, sz = 0, dst_node = 0, dst_port = 0, at = 0;
++	if (ver == QRTR_HDR_VER1 && len >= 32U) {
++		type = ast_get_le32(data + 4);
++		src_node = ast_get_le32(data + 8);
++		src_port = ast_get_le32(data + 12);
++		confirm = ast_get_le32(data + 16);
++		sz = ast_get_le32(data + 20);
++		dst_node = ast_get_le32(data + 24);
++		dst_port = ast_get_le32(data + 28);
++		at = 32U;
++	} else if ((ver & 0xffU) == 2U && len >= 16U) {
++		uint32_t w0 = ver;
++		type = (w0 >> 8) & 0xffU;
++		confirm = ((w0 >> 16) & 1U);
++		uint32_t optlen = (w0 >> 24) & 0xffU;
++		src_node = ast_get_le16(data + 4);
++		src_port = ast_get_le16(data + 6);
++		dst_node = ast_get_le16(data + 8);
++		dst_port = ast_get_le16(data + 10);
++		if (src_port == 0xfffeU) src_port = QRTR_CONTROL;
++		if (dst_port == 0xfffeU) dst_port = QRTR_CONTROL;
++		sz = ast_get_le32(data + 12);
++		at = 16U + optlen;
++	} else {
++		return;
++	}
++	if (at > len || sz > len - at) {
++		return;
++	}
++	adsp_st.qrtr_rx_cnt++;
++	if (!adsp_st.qrtr_peer) {
++		adsp_st.qrtr_peer = src_node;
++	}
++	if (type == QRTR_RESUME_TX) {
++		return;
++	}
++	if (confirm) {
++		struct ast_qrtr_ctrl resume = { QRTR_RESUME_TX, { dst_node, dst_port, 0, 0 } };
++		(void)ast_qrtr_send(QRTR_RESUME_TX, dst_port, src_node, src_port, &resume, sizeof(resume), true);
++	}
++	if (dst_port == QRTR_CONTROL || type == QRTR_HELLO || type == QRTR_BYE ||
++	    type == QRTR_NEW_SERVER || type == QRTR_DEL_SERVER || type == QRTR_NEW_LOOKUP) {
++		struct ast_qrtr_ctrl c = { 0 };
++		uint32_t cpy = sz < sizeof(c) ? sz : (uint32_t)sizeof(c);
++		memcpy(&c, data + at, cpy);
++		if (c.cmd == QRTR_HELLO && !adsp_st.qrtr_hello_sent) {
++			adsp_st.qrtr_hello_sent = true;
++			struct ast_qrtr_ctrl hello = { QRTR_HELLO, { 0, 0, 0, 0 } };
++			(void)ast_qrtr_send(QRTR_HELLO, QRTR_CONTROL, src_node, QRTR_CONTROL, &hello, sizeof(hello), true);
++			struct ast_qrtr_ctrl lk = { QRTR_NEW_LOOKUP, { QMI_SSC_SVC, 0, 0, 0 } };
++			(void)ast_qrtr_send(QRTR_NEW_LOOKUP, QRTR_CONTROL, src_node, QRTR_CONTROL, &lk, sizeof(lk), true);
++			printf("SWEET ADSP: QRTR hello with node %u\n", src_node);
++		} else if (c.cmd == QRTR_NEW_SERVER) {
++			if (c.w[0] == QMI_SSC_SVC) {
++				adsp_st.ssc_up = true;
++				adsp_st.ssc_node = c.w[2];
++				adsp_st.ssc_port = c.w[3];
++				printf("SWEET ADSP: QRTR SSC service %u at node %u port %u\n",
++				    c.w[0], adsp_st.ssc_node, adsp_st.ssc_port);
++			}
++		} else if ((c.cmd == QRTR_DEL_SERVER && c.w[2] == adsp_st.ssc_node && c.w[3] == adsp_st.ssc_port) ||
++		    (c.cmd == QRTR_BYE && src_node == adsp_st.ssc_node)) {
++			adsp_st.ssc_up = false;
++			adsp_st.als_streaming = false;
++		}
++		return;
++	}
++	if (type == QRTR_DATA && dst_port == QRTR_PORT_SSC) {
++		ast_ssc_rx(data + at, sz);
++	}
++}
++
++static void
++ast_fastrpc_input(const uint8_t *data, uint32_t len)
++{
++	adsp_st.frpc_rx_cnt++;
++	if (adsp_st.frpc_rx_cnt <= 8U) {
++		uint32_t w0 = len >= 4U ? ast_get_le32(data) : 0U;
++		uint32_t w1 = len >= 8U ? ast_get_le32(data + 4) : 0U;
++		printf("SWEET ADSP: FastRPC RX #%u len=%u w0=%#x w1=%#x\n",
++		    adsp_st.frpc_rx_cnt, len, w0, w1);
++	}
++}
++
++bool sweet_adsp_gpr_ready(void);
++bool
++sweet_adsp_gpr_ready(void)
++{
++	return adsp_st.gpr_open && adsp_st.gpr_acked;
++}
++
++int sweet_adsp_gpr_send(const void *data, uint32_t len);
++int
++sweet_adsp_gpr_send(const void *data, uint32_t len)
++{
++	return ast_glink_send_data(AST_CH_GPR, data, len);
++}
++
++void sweet_adsp_gpr_set_rx(ast_gpr_rx_fn fn);
++void
++sweet_adsp_gpr_set_rx(ast_gpr_rx_fn fn)
++{
++	adsp_st.gpr_rx = fn;
++}
++
++static void
++ast_ssc_tick(uint32_t elapsed_ms)
++{
++	static uint32_t retry_ms;
++	if (!adsp_st.als_en || !adsp_st.ssc_up) {
++		return;
++	}
++	if (!adsp_st.als_found) {
++		if (!adsp_st.als_lookup_sent || retry_ms >= 2000U) {
++			adsp_st.als_lookup_sent = true;
++			retry_ms = 0U;
++			ast_ssc_lookup_als();
++		} else {
++			retry_ms += elapsed_ms;
++		}
++	} else if (!adsp_st.als_streaming) {
++		adsp_st.als_streaming = true;
++		ast_ssc_send_req(adsp_st.als_low, adsp_st.als_high, SSC_MSG_ON_CHANGE, NULL, 0);
++		printf("SWEET ADSP: SSC ambient_light stream started\n");
++	}
++}
++
+ static void
+ ast_glink_pump(void)
+ {
+@@ -731,9 +1411,10 @@ ast_glink_pump(void)
+ 			if (!adsp_st.glink_up) {
+ 				adsp_st.glink_up = true;
+ 				adsp_st.our_next_intent = 10U;
+-				ast_glink_send_cmd(GLINK_OPEN, 1U, 19U, "PMIC_RTR_ADSP_APPS", 19U);
+-				ast_glink_send_cmd(GLINK_OPEN, 2U, 7U, "IPCRTR", 7U);
+-				ast_glink_send_cmd(GLINK_OPEN, 3U, 10U, "adsp_apps", 10U);
++				ast_glink_send_cmd(GLINK_OPEN, AST_CH_PMIC, 19U, "PMIC_RTR_ADSP_APPS", 19U);
++				ast_glink_send_cmd(GLINK_OPEN, AST_CH_QRTR, 7U, "IPCRTR", 7U);
++				ast_glink_send_cmd(GLINK_OPEN, AST_CH_GPR, 10U, "adsp_apps", 10U);
++				ast_glink_send_cmd(GLINK_OPEN, AST_CH_FASTRPC, 22U, "fastrpcglink-apps-dsp", 22U);
+ 			}
+ 		} else if (m.cmd == GLINK_OPEN) {
+ 			char name[33];
+@@ -746,24 +1427,54 @@ ast_glink_pump(void)
+ 				adsp_st.pmic_their_id = m.p1;
+ 				adsp_st.pmic_open = true;
+ 				uint32_t intents[4] = { 512, 1, 512, 2 };
+-				ast_glink_send_cmd(GLINK_INTENT, 1U, 2U, intents, sizeof(intents));
++				ast_glink_send_cmd(GLINK_INTENT, AST_CH_PMIC, 2U, intents, sizeof(intents));
+ 			} else if (strcmp(name, "IPCRTR") == 0) {
+ 				adsp_st.qrtr_their_id = m.p1;
+ 				adsp_st.qrtr_open = true;
+-				uint32_t intents[2] = { 2048, 3 };
+-				ast_glink_send_cmd(GLINK_INTENT, 2U, 1U, intents, sizeof(intents));
++				uint32_t intents[12];
++				for (uint32_t k = 0; k < 6U; k++) {
++					intents[k * 2U + 0U] = 4096U;
++					intents[k * 2U + 1U] = ++adsp_st.our_next_intent;
++				}
++				ast_glink_send_cmd(GLINK_INTENT, AST_CH_QRTR, 6U, intents, sizeof(intents));
+ 			} else if (strcmp(name, "adsp_apps") == 0) {
++				adsp_st.gpr_their_id = m.p1;
+ 				adsp_st.gpr_open = true;
++				uint32_t intents[16];
++				for (uint32_t k = 0; k < 8U; k++) {
++					intents[k * 2U + 0U] = 512U;
++					intents[k * 2U + 1U] = ++adsp_st.our_next_intent;
++				}
++				ast_glink_send_cmd(GLINK_INTENT, AST_CH_GPR, 8U, intents, sizeof(intents));
++			} else if (strcmp(name, "fastrpcglink-apps-dsp") == 0) {
++				adsp_st.frpc_their_id = m.p1;
++				adsp_st.frpc_open = true;
++				uint32_t intents[16];
++				for (uint32_t k = 0; k < 6U; k++) {
++					intents[k * 2U + 0U] = 256U;
++					intents[k * 2U + 1U] = ++adsp_st.our_next_intent;
++				}
++				for (uint32_t k = 6U; k < 8U; k++) {
++					intents[k * 2U + 0U] = 4096U;
++					intents[k * 2U + 1U] = ++adsp_st.our_next_intent;
++				}
++				ast_glink_send_cmd(GLINK_INTENT, AST_CH_FASTRPC, 8U, intents, sizeof(intents));
+ 			}
+ 		} else if (m.cmd == GLINK_OPEN_ACK) {
+-			if (m.p1 == 1U) {
+-				adsp_st.pmic_acked = true;
+-			}
++			if (m.p1 == AST_CH_PMIC) adsp_st.pmic_acked = true;
++			else if (m.p1 == AST_CH_QRTR) adsp_st.qrtr_acked = true;
++			else if (m.p1 == AST_CH_GPR) adsp_st.gpr_acked = true;
++			else if (m.p1 == AST_CH_FASTRPC) adsp_st.frpc_acked = true;
+ 		} else if (m.cmd == GLINK_INTENT_REQ_ACK) {
++			uint32_t ch = ast_ch_from_their_id(m.p1);
++			if (ch < 5U) {
++				adsp_st.tx_req_sent[ch] = false;
++			}
+ 			if (m.p1 == adsp_st.pmic_their_id) {
+ 				printf("SWEET ADSP: PMIC INTENT_REQ_ACK granted=%u\n", m.p2);
+ 			}
+ 		} else if (m.cmd == GLINK_INTENT && m.p2 > 0) {
++			uint32_t ch = ast_ch_from_their_id(m.p1);
+ 			for (uint32_t i = 0; i < m.p2; i++) {
+ 				uint32_t iw[2];
+ 				for (uint32_t b = 0; b < 8; b++) {
+@@ -774,13 +1485,22 @@ ast_glink_pump(void)
+ 					adsp_st.pmic_intent_id = iw[1];
+ 					adsp_st.pmic_intent_busy = false;
+ 					printf("SWEET ADSP: PMIC intent ready id=%u sz=%u\n", iw[1], iw[0]);
+-				} else if (m.p1 == adsp_st.qrtr_their_id && !adsp_st.qrtr_intent_id) {
+-					adsp_st.qrtr_intent_id = iw[1];
++				} else if (ch >= 2U && ch < 5U) {
++					for (unsigned s = 0; s < AST_TX_INTENTS_MAX; s++) {
++						if (adsp_st.tx[ch][s].id == 0) {
++							adsp_st.tx[ch][s].sz = iw[0];
++							adsp_st.tx[ch][s].id = iw[1];
++							adsp_st.tx[ch][s].busy = false;
++							break;
++						}
++					}
++					if (ch == AST_CH_QRTR && !adsp_st.qrtr_intent_id) {
++						adsp_st.qrtr_intent_id = iw[1];
++					}
+ 				}
+ 			}
+ 		} else if (m.cmd == GLINK_INTENT_REQ) {
+-			uint32_t our_ch = (m.p1 == adsp_st.pmic_their_id) ? 1U :
+-			    (m.p1 == adsp_st.qrtr_their_id) ? 2U : 0U;
++			uint32_t our_ch = ast_ch_from_their_id(m.p1);
+ 			if (our_ch && m.p2 > 0 && m.p2 <= 0x10000U) {
+ 				uint32_t iw[2] = { m.p2, ++adsp_st.our_next_intent };
+ 				ast_glink_send_cmd(GLINK_INTENT_REQ_ACK, our_ch, 1U, NULL, 0);
+@@ -795,6 +1515,20 @@ ast_glink_pump(void)
+ 					adsp_st.pmic_intent_id = 0;
+ 					adsp_st.pmic_req_sent = false;
+ 				}
++			} else {
++				uint32_t ch = ast_ch_from_their_id(m.p1);
++				if (ch >= 2U && ch < 5U) {
++					for (unsigned s = 0; s < AST_TX_INTENTS_MAX; s++) {
++						if (adsp_st.tx[ch][s].id == m.p2) {
++							adsp_st.tx[ch][s].busy = false;
++							if (m.cmd == GLINK_DONE) {
++								adsp_st.tx[ch][s].id = 0;
++								adsp_st.tx[ch][s].sz = 0;
++							}
++							break;
++						}
++					}
++				}
+ 			}
+ 		} else if (m.cmd == GLINK_READ_NOTIFY) {
+ 			wr32(adsp_st.ipcc, AST_IPCC_SEND, (AST_IPCC_LPASS << 16) | AST_IPCC_SIG_GLINK);
+@@ -808,9 +1542,34 @@ ast_glink_pump(void)
+ 				adsp_st.batt_res = bm.words[2];
+ 				__atomic_add_fetch(&adsp_st.batt_answers, 1, __ATOMIC_RELEASE);
+ 			}
+-			ast_glink_send_cmd(GLINK_DONE_REUSE, 1U, intent_id, NULL, 0);
+-		} else if (m.cmd == GLINK_DATA && m.p1 == adsp_st.qrtr_their_id) {
+-			ast_glink_send_cmd(GLINK_DONE_REUSE, 2U, intent_id, NULL, 0);
++			ast_glink_send_cmd(GLINK_DONE_REUSE, AST_CH_PMIC, intent_id, NULL, 0);
++		} else if ((m.cmd == GLINK_DATA || m.cmd == GLINK_DATA_MORE) &&
++		    (m.p1 == adsp_st.qrtr_their_id || m.p1 == adsp_st.gpr_their_id || m.p1 == adsp_st.frpc_their_id)) {
++			uint32_t ch = ast_ch_from_their_id(m.p1);
++			if (ch >= 2U && ch < 5U) {
++				if (adsp_st.rx_len[ch] + piece <= AST_RX_BUF_MAX) {
++					for (uint32_t i = 0; i < piece; i++) {
++						adsp_st.rx_stage[ch][adsp_st.rx_len[ch] + i] = q[(tail + 16 + i) % qsz];
++					}
++					adsp_st.rx_len[ch] += piece;
++				} else {
++					adsp_st.rx_len[ch] = 0;
++				}
++				if (m.cmd == GLINK_DATA) {
++					uint32_t flen = adsp_st.rx_len[ch];
++					adsp_st.rx_len[ch] = 0;
++					if (flen > 0U) {
++						if (ch == AST_CH_QRTR) {
++							ast_qrtr_input(adsp_st.rx_stage[ch], flen);
++						} else if (ch == AST_CH_GPR && adsp_st.gpr_rx != NULL) {
++							adsp_st.gpr_rx(adsp_st.rx_stage[ch], flen);
++						} else if (ch == AST_CH_FASTRPC) {
++							ast_fastrpc_input(adsp_st.rx_stage[ch], flen);
++						}
++					}
++				}
++				ast_glink_send_cmd(GLINK_DONE_REUSE, ch, intent_id, NULL, 0);
++			}
+ 		}
+ 		wr32(adsp_st.smem, adsp_st.desc_off + 8U, (tail + padded) % qsz);
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+@@ -944,10 +1703,14 @@ ast_adsp_thread(void *arg __unused, wait_result_t wr __unused)
+ 		    ast_smem_find_item(480, &o480, &s480), s480);
+ 	}
+ 
++	uint32_t batt_tick_ms = 5000U;
+ 	for (;;) {
++		uint32_t step_ms = adsp_st.valid ? 100U : 50U;
+ 		ast_smp2p_poll();
+ 		ast_glink_pump();
+-		if (adsp_st.pmic_open) {
++		ast_ssc_tick(step_ms);
++		if (adsp_st.pmic_open && (!adsp_st.valid || batt_tick_ms >= 5000U)) {
++			batt_tick_ms = 0U;
+ 			uint32_t cap = 0, st = 0, volt = 0, curr = 0, usb = 0;
+ 			if (ast_battmgr_get(BATTMGR_BATT_GET, BATT_CAPACITY, &cap) &&
+ 			    ast_battmgr_get(BATTMGR_BATT_GET, BATT_VOLT_NOW, &volt) &&
+@@ -969,7 +1732,8 @@ ast_adsp_thread(void *arg __unused, wait_result_t wr __unused)
+ 				    adsp_st.pct, adsp_st.mv, adsp_st.ma, usb, st);
+ 			}
+ 		}
+-		delay_for_interval(adsp_st.valid ? 5000 : 100, NSEC_PER_MSEC);
++		batt_tick_ms += step_ms;
++		delay_for_interval(step_ms, NSEC_PER_MSEC);
+ 	}
+ }
+ 
+@@ -992,10 +1756,27 @@ sweet_battery_asteroids_read(unsigned *percent, unsigned *mv, int *ma,
+ 	return ok;
+ }
+ 
++static int
++sweet_als_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char buf[256];
++	snprintf(buf, sizeof(buf),
++	    "en=%d qrtr=%d ssc=%d found=%d stream=%d samples=%u reports=%u mlux=%u frpc_rx=%u",
++	    adsp_st.als_en, adsp_st.qrtr_open ? 1 : 0, adsp_st.ssc_up ? 1 : 0,
++	    adsp_st.als_found ? 1 : 0, adsp_st.als_streaming ? 1 : 0,
++	    adsp_st.als_samples, adsp_st.als_reports, adsp_st.als_last_mlux,
++	    adsp_st.frpc_rx_cnt);
++	return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sweet_als_sysctl, "A", "Asteroids SSC ambient light and FastRPC status");
++
+ void
+ sweet_adsp_asteroids_init(void)
+ {
+-	int en = 0;
++	int en = 0, als = 1;
+ 	if (!sweet_board_asteroids() || adsp_st.started) {
+ 		return;
+ 	}
+@@ -1003,6 +1784,8 @@ sweet_adsp_asteroids_init(void)
+ 	if (en <= 0) {
+ 		return;
+ 	}
++	PE_parse_boot_argn("sweetals", &als, sizeof(als));
++	adsp_st.als_en = als > 0 ? 1 : 0;
+ 	adsp_st.started = true;
+ 	thread_t th;
+ 	if (kernel_thread_start(ast_adsp_thread, NULL, &th) == KERN_SUCCESS) {
+diff --git a/bsd/dev/sweet_audio_asteroids.c b/bsd/dev/sweet_audio_asteroids.c
+index c26fb81..df459ca 100644
+--- a/bsd/dev/sweet_audio_asteroids.c
++++ b/bsd/dev/sweet_audio_asteroids.c
+@@ -14,12 +14,25 @@
+  */
+ #include <stdint.h>
+ #include <stdbool.h>
++#include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <sys/sysctl.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
+ #include <pexpert/pexpert.h>
+ #include <mach/vm_types.h>
+ #include "sweet_board.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void delay(int usec);
++typedef void (*ast_gpr_rx_fn)(const void *data, uint32_t len);
++extern bool sweet_adsp_gpr_ready(void);
++extern int sweet_adsp_gpr_send(const void *data, uint32_t len);
++extern void sweet_adsp_gpr_set_rx(ast_gpr_rx_fn fn);
+ void sweet_audio_asteroids_probe(void);
+ 
+ #define AST_SCM_SMC64_SIP_YIELD 0x42000000U
+@@ -42,6 +55,42 @@ void sweet_audio_asteroids_probe(void);
+ #define AST_TLMM_BASE           0x0f100000ULL
+ #define AST_TFA0_RST_GPIO       141U            /* 0x8d: tfa98xx@34 */
+ #define AST_TFA1_RST_GPIO       142U            /* 0x8e: tfa98xx@35 */
++#define AST_I2C_SDA_GPIO        59U             /* qup1_se6_l0 (qupv3_se13_i2c) */
++#define AST_I2C_SCL_GPIO        60U             /* qup1_se6_l1 (qupv3_se13_i2c) */
++#define AST_TLMM_CFG_PULL_UP    3U
++#define AST_TLMM_CFG_OUT        (1U << 9)
++
++#define AST_GPR_DOM_APPS        2U
++#define AST_GPR_DOM_ADSP        3U
++#define AST_GPR_PORT_APPS       0x1001U
++#define AST_GPR_PORT_APM        0x0001U         /* GPR_APM_MODULE_IID */
++#define AST_APM_GET_SPF_STATE   0x01001021U
++
++struct ast_gpr_hdr {
++	uint32_t ver_hdr_pkt;   /* [3:0] ver=0, [7:4] hdr_size=5, [27:8] pkt_size */
++	uint8_t  dst_dom;
++	uint8_t  src_dom;
++	uint16_t reserved;
++	uint32_t src_port;
++	uint32_t dst_port;
++	uint32_t token;
++	uint32_t opcode;
++};
++
++static struct {
++	bool started;
++	vm_offset_t tlmm;
++	bool tfa34_ok, tfa35_ok;
++	uint16_t tfa34_rev, tfa35_rev;
++	uint16_t tfa34_st, tfa35_st;
++	volatile uint32_t spf_rx_cnt;
++	uint32_t spf_last_op;
++	uint32_t spf_state;
++	bool dev_ready;
++	int cmajor;
++	uint64_t pcm_bytes;
++	uint32_t pcm_writes;
++} audio_st;
+ 
+ #define AST_SPMI_CORE_PA        0x0c400000ULL
+ #define AST_SPMI_CNFG_PA        0x0c42d000ULL
+@@ -237,19 +286,310 @@ ast_audio_probe_spmi(void)
+ 	}
+ }
+ 
++static inline void
++ast_audio_wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline uint32_t
++ast_gpio_cfg_off(unsigned pin)
++{
++	return 0x1000U * pin;
++}
++
++static inline uint32_t
++ast_gpio_io_off(unsigned pin)
++{
++	return 0x1000U * pin + 4U;
++}
++
++static inline void
++ast_i2c_line(unsigned pin, bool high)
++{
++	ast_audio_wr32(audio_st.tlmm, ast_gpio_io_off(pin), 0U);
++	ast_audio_wr32(audio_st.tlmm, ast_gpio_cfg_off(pin),
++	    AST_TLMM_CFG_PULL_UP | (high ? 0U : AST_TLMM_CFG_OUT));
++}
++
++static inline bool
++ast_i2c_level(unsigned pin)
++{
++	return (ast_audio_rd32(audio_st.tlmm, ast_gpio_io_off(pin)) & 1U) != 0;
++}
++
++static void
++ast_i2c_start(void)
++{
++	ast_i2c_line(AST_I2C_SDA_GPIO, true);
++	ast_i2c_line(AST_I2C_SCL_GPIO, true);
++	delay(5);
++	ast_i2c_line(AST_I2C_SDA_GPIO, false);
++	delay(5);
++	ast_i2c_line(AST_I2C_SCL_GPIO, false);
++	delay(5);
++}
++
++static void
++ast_i2c_stop(void)
++{
++	ast_i2c_line(AST_I2C_SDA_GPIO, false);
++	delay(5);
++	ast_i2c_line(AST_I2C_SCL_GPIO, true);
++	delay(5);
++	ast_i2c_line(AST_I2C_SDA_GPIO, true);
++	delay(5);
++}
++
++static bool
++ast_i2c_bit(bool out)
++{
++	ast_i2c_line(AST_I2C_SDA_GPIO, out);
++	delay(5);
++	ast_i2c_line(AST_I2C_SCL_GPIO, true);
++	for (unsigned s = 0; !ast_i2c_level(AST_I2C_SCL_GPIO) && s < 100U; s++) {
++		delay(5);
++	}
++	delay(5);
++	bool in = ast_i2c_level(AST_I2C_SDA_GPIO);
++	ast_i2c_line(AST_I2C_SCL_GPIO, false);
++	return in;
++}
++
++static bool
++ast_i2c_write_byte(uint8_t byte)
++{
++	for (int b = 7; b >= 0; b--) {
++		(void)ast_i2c_bit(((byte >> b) & 1U) != 0);
++	}
++	return !ast_i2c_bit(true);
++}
++
++static uint8_t
++ast_i2c_read_byte(bool ack)
++{
++	uint8_t byte = 0;
++	for (int b = 7; b >= 0; b--) {
++		byte = (uint8_t)((byte << 1) | (ast_i2c_bit(true) ? 1U : 0U));
++	}
++	(void)ast_i2c_bit(!ack);
++	return byte;
++}
++
++static bool
++ast_i2c_read_reg16(uint8_t addr7, uint8_t reg, uint16_t *out)
++{
++	if (!audio_st.tlmm) {
++		return false;
++	}
++	uint32_t sda_cfg = ast_audio_rd32(audio_st.tlmm, ast_gpio_cfg_off(AST_I2C_SDA_GPIO));
++	uint32_t scl_cfg = ast_audio_rd32(audio_st.tlmm, ast_gpio_cfg_off(AST_I2C_SCL_GPIO));
++	uint32_t sda_io = ast_audio_rd32(audio_st.tlmm, ast_gpio_io_off(AST_I2C_SDA_GPIO));
++	uint32_t scl_io = ast_audio_rd32(audio_st.tlmm, ast_gpio_io_off(AST_I2C_SCL_GPIO));
++
++	ast_i2c_line(AST_I2C_SDA_GPIO, true);
++	ast_i2c_line(AST_I2C_SCL_GPIO, true);
++	delay(5);
++	if (!ast_i2c_level(AST_I2C_SDA_GPIO) && ast_i2c_level(AST_I2C_SCL_GPIO)) {
++		for (unsigned c = 0; c < 9U && !ast_i2c_level(AST_I2C_SDA_GPIO); c++) {
++			ast_i2c_line(AST_I2C_SCL_GPIO, false);
++			delay(5);
++			ast_i2c_line(AST_I2C_SCL_GPIO, true);
++			delay(5);
++		}
++		ast_i2c_stop();
++	}
++	bool ok = false;
++	if (ast_i2c_level(AST_I2C_SDA_GPIO) && ast_i2c_level(AST_I2C_SCL_GPIO)) {
++		ast_i2c_start();
++		if (ast_i2c_write_byte((uint8_t)(addr7 << 1)) && ast_i2c_write_byte(reg)) {
++			ast_i2c_start();
++			if (ast_i2c_write_byte((uint8_t)((addr7 << 1) | 1U))) {
++				uint8_t hi = ast_i2c_read_byte(true);
++				uint8_t lo = ast_i2c_read_byte(false);
++				*out = (uint16_t)(((uint16_t)hi << 8) | lo);
++				ok = true;
++			}
++		}
++		ast_i2c_stop();
++	}
++	ast_audio_wr32(audio_st.tlmm, ast_gpio_io_off(AST_I2C_SDA_GPIO), sda_io & 2U);
++	ast_audio_wr32(audio_st.tlmm, ast_gpio_io_off(AST_I2C_SCL_GPIO), scl_io & 2U);
++	ast_audio_wr32(audio_st.tlmm, ast_gpio_cfg_off(AST_I2C_SDA_GPIO), sda_cfg);
++	ast_audio_wr32(audio_st.tlmm, ast_gpio_cfg_off(AST_I2C_SCL_GPIO), scl_cfg);
++	return ok;
++}
++
++static void
++ast_tfa_probe_amps(void)
++{
++	if (!audio_st.tlmm) {
++		audio_st.tlmm = ml_io_map((vm_offset_t)AST_TLMM_BASE, 0x100000);
++	}
++	if (!audio_st.tlmm) {
++		return;
++	}
++	/* Release active-high reset on tfa98xx@34 (GPIO 141) and tfa98xx@35 (GPIO 142) */
++	static const unsigned rst[2] = { AST_TFA0_RST_GPIO, AST_TFA1_RST_GPIO };
++	for (unsigned i = 0; i < 2U; i++) {
++		ast_audio_wr32(audio_st.tlmm, ast_gpio_cfg_off(rst[i]), AST_TLMM_CFG_OUT);
++		ast_audio_wr32(audio_st.tlmm, ast_gpio_io_off(rst[i]), 2U);
++	}
++	delay(1000);
++	for (unsigned i = 0; i < 2U; i++) {
++		ast_audio_wr32(audio_st.tlmm, ast_gpio_io_off(rst[i]), 0U);
++	}
++	delay(5000);
++
++	uint16_t rev = 0, st = 0, sys = 0;
++	if (ast_i2c_read_reg16(0x34U, 0x03U, &rev)) {
++		(void)ast_i2c_read_reg16(0x34U, 0x00U, &st);
++		(void)ast_i2c_read_reg16(0x34U, 0x09U, &sys);
++		audio_st.tfa34_ok = true;
++		audio_st.tfa34_rev = rev;
++		audio_st.tfa34_st = st;
++		printf("SWEET AUDIO-AST: tfa98xx@34 rev=%#06x status=%#06x sys_ctrl=%#06x\n", rev, st, sys);
++	} else {
++		printf("SWEET AUDIO-AST: tfa98xx@34 I2C NACK (gpio59/60)\n");
++	}
++	rev = st = sys = 0;
++	if (ast_i2c_read_reg16(0x35U, 0x03U, &rev)) {
++		(void)ast_i2c_read_reg16(0x35U, 0x00U, &st);
++		(void)ast_i2c_read_reg16(0x35U, 0x09U, &sys);
++		audio_st.tfa35_ok = true;
++		audio_st.tfa35_rev = rev;
++		audio_st.tfa35_st = st;
++		printf("SWEET AUDIO-AST: tfa98xx@35 rev=%#06x status=%#06x sys_ctrl=%#06x\n", rev, st, sys);
++	} else {
++		printf("SWEET AUDIO-AST: tfa98xx@35 I2C NACK (gpio59/60)\n");
++	}
++}
++
++static void
++ast_audio_gpr_rx(const void *data, uint32_t len)
++{
++	if (len < sizeof(struct ast_gpr_hdr)) {
++		return;
++	}
++	const struct ast_gpr_hdr *h = (const struct ast_gpr_hdr *)data;
++	uint32_t pay0 = (len >= sizeof(*h) + 4U) ? *(const uint32_t *)((const uint8_t *)data + sizeof(*h)) : 0U;
++	audio_st.spf_last_op = h->opcode;
++	if (len >= sizeof(*h) + 4U) {
++		audio_st.spf_state = pay0;
++	}
++	uint32_t cnt = __atomic_add_fetch(&audio_st.spf_rx_cnt, 1U, __ATOMIC_RELEASE);
++	if (cnt <= 8U) {
++		printf("SWEET AUDIO-AST: GPR RX #%u opcode=%#x src=%u:%#x dst=%u:%#x len=%u pay0=%#x\n",
++		    cnt, h->opcode, h->src_dom, h->src_port, h->dst_dom, h->dst_port, len, pay0);
++	}
++}
++
++static void
++ast_audio_gpr_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	sweet_adsp_gpr_set_rx(ast_audio_gpr_rx);
++	for (unsigned s = 0; s < 200U && !sweet_adsp_gpr_ready(); s++) {
++		delay_for_interval(100, NSEC_PER_MSEC);
++	}
++	if (!sweet_adsp_gpr_ready()) {
++		printf("SWEET AUDIO-AST: GPR channel adsp_apps not ready after 20s\n");
++		return;
++	}
++	printf("SWEET AUDIO-AST: GPR adsp_apps open; querying SPF state\n");
++	for (unsigned tries = 0; tries < 5U && __atomic_load_n(&audio_st.spf_rx_cnt, __ATOMIC_ACQUIRE) == 0; tries++) {
++		struct ast_gpr_hdr pkt;
++		bzero(&pkt, sizeof(pkt));
++		pkt.ver_hdr_pkt = (0U) | (6U << 4) | ((uint32_t)sizeof(pkt) << 8);
++		pkt.dst_dom = AST_GPR_DOM_ADSP;
++		pkt.src_dom = AST_GPR_DOM_APPS;
++		pkt.src_port = AST_GPR_PORT_APPS;
++		pkt.dst_port = AST_GPR_PORT_APM;
++		pkt.token = tries + 1U;
++		pkt.opcode = AST_APM_GET_SPF_STATE;
++		int err = sweet_adsp_gpr_send(&pkt, (uint32_t)sizeof(pkt));
++		if (err != 0) {
++			printf("SWEET AUDIO-AST: GPR SPF query send err=%d\n", err);
++		}
++		delay_for_interval(1000, NSEC_PER_MSEC);
++	}
++}
++
++static int ast_audio_open(dev_t dev, int flags, int devtype, struct proc *p)
++{ (void)dev; (void)flags; (void)devtype; (void)p; return 0; }
++static int ast_audio_close(dev_t dev, int flags, int devtype, struct proc *p)
++{ (void)dev; (void)flags; (void)devtype; (void)p; return 0; }
++static int ast_audio_write(dev_t dev, struct uio *uio, int ioflag)
++{
++	(void)dev; (void)ioflag;
++	user_ssize_t rem = uio_resid(uio);
++	if (rem <= 0) return 0;
++	uint8_t tmp[512];
++	while (rem > 0) {
++		int chunk = rem > (user_ssize_t)sizeof(tmp) ? (int)sizeof(tmp) : (int)rem;
++		int err = uiomove((char *)tmp, chunk, uio);
++		if (err) return err;
++		audio_st.pcm_bytes += (uint64_t)chunk;
++		rem -= chunk;
++	}
++	audio_st.pcm_writes++;
++	return 0;
++}
++
++static const struct cdevsw ast_audio_cdevsw = {
++	.d_open       = ast_audio_open,
++	.d_close      = ast_audio_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = ast_audio_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++static int
++sweet_audio_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char buf[256];
++	snprintf(buf, sizeof(buf),
++	    "tfa34=%#x tfa35=%#x gpr=%d spf_rx=%u spf_op=%#x spf_st=%u dev=%d pcm_bytes=%llu",
++	    audio_st.tfa34_ok ? audio_st.tfa34_rev : 0U,
++	    audio_st.tfa35_ok ? audio_st.tfa35_rev : 0U,
++	    sweet_adsp_gpr_ready() ? 1 : 0,
++	    audio_st.spf_rx_cnt, audio_st.spf_last_op, audio_st.spf_state,
++	    audio_st.dev_ready ? 1 : 0, (unsigned long long)audio_st.pcm_bytes);
++	return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_audio, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sweet_audio_sysctl, "A", "Asteroids audio amp, GPR SPF, and /dev/sweet-audio state");
++
+ void
+ sweet_audio_asteroids_probe(void)
+ {
+-	int mode = 0;
++	int mode = 0, adsp = 0;
+ 	if (!sweet_board_asteroids()) {
+ 		return;
+ 	}
+-	PE_parse_boot_argn("sweetaudio_ast", &mode, sizeof(mode));
++	bool has_arg = PE_parse_boot_argn("sweetaudio_ast", &mode, sizeof(mode));
++	if (!has_arg) {
++		PE_parse_boot_argn("sweetadsp", &adsp, sizeof(adsp));
++		mode = adsp > 0 ? 1 : 0;
++	}
+ 	if (mode <= 0) {
+ 		return;
+ 	}
+ 
+-	printf("SWEET AUDIO-AST: ADSP + TFA98xx + PMIC Phase 2 probe (mode=%d)\n", mode);
++	printf("SWEET AUDIO-AST: ADSP + TFA98xx + GPR Audio bring-up (mode=%d)\n", mode);
+ 
+ 	uint64_t pas_val = 0;
+ 	uint64_t pas_rc = ast_audio_pas_supported(AST_PAS_ID_ADSP, &pas_val);
+@@ -266,4 +606,20 @@ sweet_audio_asteroids_probe(void)
+ 	ast_audio_probe_gpio("tfa98xx@35 rst", AST_TFA1_RST_GPIO);
+ 	ast_audio_probe_se13(mode);
+ 	ast_audio_probe_spmi();
++	ast_tfa_probe_amps();
++	if (!audio_st.dev_ready) {
++		audio_st.cmajor = cdevsw_add(-1, &ast_audio_cdevsw);
++		if (audio_st.cmajor >= 0) {
++			devfs_make_node(makedev(audio_st.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "sweet-audio");
++			audio_st.dev_ready = true;
++			printf("SWEET AUDIO-AST: /dev/sweet-audio registered (major %d)\n", audio_st.cmajor);
++		}
++	}
++	if (!audio_st.started) {
++		audio_st.started = true;
++		thread_t th;
++		if (kernel_thread_start(ast_audio_gpr_thread, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++	}
+ }
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index d01af90..dd9da58 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1330,6 +1330,15 @@ sweet_ufs_init(void)
+ 			sweet_usb_probe();
+ 		}
+ 		sweet_wifi_asteroids_probe();
++		{
++			int ast_wifi = 0;
++			if (!PE_parse_boot_argn("sweetwifi_ast", &ast_wifi, sizeof(ast_wifi))) {
++				(void)PE_parse_boot_argn("sweetwifi", &ast_wifi, sizeof(ast_wifi));
++			}
++			if (ast_wifi > 0) {
++				sweet80211_init();
++			}
++		}
+ 		sweet_audio_asteroids_probe();
+ 		sweet_adsp_asteroids_init();
+ 		/* EPSS CPU frequency (sweet_cpufreq.c) */
+diff --git a/bsd/dev/sweet_wifi_asteroids.c b/bsd/dev/sweet_wifi_asteroids.c
+index 237f033..3d15c31 100644
+--- a/bsd/dev/sweet_wifi_asteroids.c
++++ b/bsd/dev/sweet_wifi_asteroids.c
+@@ -1,58 +1,229 @@
+ /*
+- * Nothing Phone (3a) "asteroids" (SM7635 volcano): Phase 1 Wi-Fi (WCN6750 / WPSS) bring-up probe.
+- * Boot-arg: sweetwifi_ast=1 (off by default; read-only SMEM + TrustZone SCM PAS query).
++ * Nothing Phone (3a) "asteroids" (SM7635 volcano): WCN6750 Wi-Fi (WPSS PAS=6) bring-up.
++ * Boot-arg: sweetwifi_ast=1 (or sweetwifi=1; off by default).
+  *
+  * Hardware map from live DT (/sys/firmware/fdt):
+- *   - qcom,smem:         0x81d00000 + 0x200000 (2 MiB)
+- *   - wpss_pas:          0x9bb00000 + 0x1900000 (25 MiB, firmware "qca6750/wpss.mdt", PAS ID 0x18 / 24)
+- *   - wlan_msa_region:   0xa6400000 + 0xc00000 (12 MiB)
+- *   - qcom,wcn6750:      MSI 0x17110040, SMMU SID 0x1400, IOVA pool 0xb0000000 + 0x10000000
++ *   - wpss_pas:        PAS ID 6, wpss_mem 0x9bb00000 + 0x1900000 (25 MiB)
++ *   - wlan_msa_region: 0xa6400000 + 0xc00000 (12 MiB)
++ *   - qcom,smem:       0x81d00000 + 0x200000, partition hosts=(0, 13)
++ *   - qcom,smp2p-wpss: remote-pid=13, items ours=617 (0x269) theirs=616 (0x268)
++ *   - qcom,ipcc:       0x00405000, client=0x18 (24), sig GLINK=0, sig SMP2P=2
++ *   - glink-edge:      "wpss", channel "IPCRTR" (QRTR -> QMI WLFW service 0x45)
++ *   - AOSS QMP:        0x0c300000 + 0x400 (IPCC client 0, sig 0)
++ *   - Firmware:        /private/var/db/fw/qca6750/{wpss.mdt, wpss.bXX, bdwlan.*, regdb.bin}
+  */
+ #include <stdint.h>
+ #include <stdbool.h>
++#include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/stat.h>
++#include <sys/vnode.h>
++#include <sys/kauth.h>
++#include <sys/uio.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <vm/pmap.h>
+ #include <pexpert/pexpert.h>
+ #include <mach/vm_types.h>
+ #include "sweet_board.h"
++#include "sweet_audio_ast_smem.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern void sweet_dma_sync_va(const void *va, vm_size_t len);
++extern int sweet_smmu_probe_sid(unsigned sid, unsigned level);
++extern void delay(int usec);
+ void sweet_wifi_asteroids_probe(void);
+ 
+-#define AST_SMEM_PA             0x81d00000ULL
+-#define AST_SMEM_SIZE           0x00200000ULL
+-#define AST_SMEM_TOC_OFF        (AST_SMEM_SIZE - 0x1000ULL)
+-#define AST_SMEM_TOC_MAGIC      0x434f5424U     /* "$TOC" */
++#define WPSS_PAS_ID             6ULL
++#define WPSS_MEM_PA             0x9bb00000ULL
++#define WPSS_MEM_SIZE           0x01900000ULL
++#define WPSS_SMMU_SID           0x1400U
+ 
+-#define AST_SCM_SMC64_SIP_YIELD 0x42000000U
++#define AST_SCM_SIP_YIELD       0x42000000U
+ #define AST_SCM_SVC_PIL         0x02U
++#define AST_SCM_PAS_INIT_IMG    0x01U
++#define AST_SCM_PAS_MEM_SETUP   0x02U
++#define AST_SCM_PAS_AUTH_RESET  0x05U
+ #define AST_SCM_PAS_IS_SUPP     0x07U
+ #define AST_SCM_INTERRUPTED     1ULL
+-#define AST_PAS_ID_WPSS         6ULL            /* Qualcomm WPSS (SM7635/sc7280/ravelin) */
+-#define AST_PAS_ID_WPSS_ALT     24ULL
+-#define AST_TLMM_BASE           0x0f100000ULL
+-#define AST_BT_SW_CTRL_GPIO     45U             /* 0x2d */
+-#define AST_BT_RESET_GPIO       53U             /* 0x35 */
+-
+-struct ast_smem_ptable_entry {
+-	uint32_t offset;
+-	uint32_t size;
+-	uint32_t flags;
+-	uint16_t host0;
+-	uint16_t host1;
+-	uint32_t cacheline;
+-	uint32_t reserved[7];
++
++#define AST_SMEM_PA             0x81d00000ULL
++#define AST_SMEM_SIZE           0x00200000ULL
++#define AST_SMEM_TOC_OFF        (AST_SMEM_SIZE - 0x1000ULL)
++#define AST_SMEM_TOC_MAGIC      0x434f5424U
++#define AST_SMEM_PART_MAGIC     0x54525024U
++#define AST_SMEM_ITEM_MAGIC     0xa5a5U
++#define AST_HOST_APPS           0U
++#define AST_HOST_WPSS           13U
++
++#define AST_HWLOCK_PA           0x01f40000ULL
++#define AST_HWLOCK_SMEM_OFF     (3U * 0x1000U)
++
++#define AST_AOP_PA              0x0c300000ULL
++#define AST_AOP_SIZE            0x400U
++#define AST_IPCC_PA             0x00405000ULL
++#define AST_IPCC_SEND           0x0cU
++#define AST_IPCC_AOP            0U
++#define AST_IPCC_WPSS           0x18U
++#define AST_IPCC_SIG_GLINK      0U
++#define AST_IPCC_SIG_SMP2P      2U
++
++#define QMP_MAGIC               0x00U
++#define QMP_VERSION             0x04U
++#define QMP_OUR_LINK            0x0cU
++#define QMP_OUR_LINK_ACK        0x10U
++#define QMP_OUR_CHANNEL         0x14U
++#define QMP_OUR_CHANNEL_ACK     0x18U
++#define QMP_OUR_BOX_SIZE        0x1cU
++#define QMP_OUR_BOX             0x20U
++#define QMP_THEIR_LINK          0x24U
++#define QMP_THEIR_LINK_ACK      0x28U
++#define QMP_THEIR_CHANNEL       0x2cU
++#define QMP_THEIR_CHANNEL_ACK   0x30U
++#define QMP_MAGIC_VAL           0x4d41494cU
++#define QMP_UP                  0x0000ffffU
++
++#define ITEM_SMP2P_OURS         617U    /* 0x269 */
++#define ITEM_SMP2P_THEIRS       616U    /* 0x268 */
++#define SMP2P_MAGIC             0x504d5324U
++#define SMP2P_VERSION           1U
++#define SMP2P_RESTART_ACKS      1U
++#define SMP2P_RESTART_DONE      (1U << 0)
++#define SMP2P_RESTART_ACK       (1U << 1)
++
++#define ITEM_GLINK_DESC         478U
++#define ITEM_GLINK_OUR_Q        479U
++#define ITEM_GLINK_THEIR_Q      480U
++
++#define GLINK_VERSION           0U
++#define GLINK_VERSION_ACK       1U
++#define GLINK_OPEN              2U
++#define GLINK_OPEN_ACK          4U
++#define GLINK_INTENT            5U
++#define GLINK_DONE              6U
++#define GLINK_INTENT_REQ        7U
++#define GLINK_INTENT_REQ_ACK    8U
++#define GLINK_DATA              9U
++#define GLINK_DATA_MORE         12U
++#define GLINK_READ_NOTIFY       13U
++#define GLINK_DONE_REUSE        14U
++
++#define QRTR_VER1               1U
++#define QRTR_DATA               1U
++#define QRTR_HELLO              2U
++#define QRTR_BYE                3U
++#define QRTR_NEW_SERVER         4U
++#define QRTR_DEL_SERVER         5U
++#define QRTR_RESUME_TX          7U
++#define QRTR_NEW_LOOKUP         10U
++#define QRTR_US                 1U
++#define QRTR_CONTROL            0xfffffffeu
++#define QRTR_PORT_WLFW          0x4010U
++
++#define QMI_WLFW_SVC            0x45U   /* 69 */
++#define WLFW_IND_REGISTER_REQ   0x0020U
++#define WLFW_FW_READY_IND       0x0021U
++#define WLFW_WLAN_MODE_REQ      0x0022U
++#define WLFW_CAP_REQ            0x0024U
++#define WLFW_BDF_DOWNLOAD_REQ   0x0025U
++#define WLFW_HOST_CAP_REQ       0x0034U
++#define WLFW_FW_INIT_DONE_IND   0x0038U
++#define WLFW_DEVICE_INFO_REQ    0x004cU
++#define WLFW_BDF_CHUNK          6144U
++
++#define WPSS_TX_INTENTS_MAX     16U
++#define WPSS_RX_BUF_MAX         8192U
++
++struct wpss_smp2p {
++	uint32_t magic, version, processors, counts, flags;
++	struct { char name[16]; uint32_t value; } entry[16];
++};
++
++struct wpss_glink_msg {
++	uint16_t cmd, p1;
++	uint32_t p2;
+ };
+ 
+-struct ast_smem_ptable {
+-	uint32_t magic;
+-	uint32_t version;
+-	uint32_t num_entries;
+-	uint32_t reserved[5];
+-	struct ast_smem_ptable_entry entry[32];
++struct wpss_tx_intent {
++	uint32_t id, sz;
++	bool busy;
+ };
+ 
++struct wpss_qrtr_hdr {
++	uint32_t ver, type, src_node, src_port, confirm_rx, size, dst_node, dst_port;
++};
++
++struct wpss_qrtr_ctrl {
++	uint32_t cmd, w[4];
++};
++
++static struct {
++	bool started;
++	int mode;
++	vm_offset_t smem, aop, ipcc, hwlock;
++	uint32_t part_off, part_size, cacheline;
++	uint32_t smp2p_our_off, smp2p_their_off;
++	uint32_t desc_off, our_q_off, their_q_off;
++	uint32_t our_q_sz, their_q_sz;
++	bool pas_ok, smp2p_ok, glink_up, qrtr_open, qrtr_acked;
++	uint32_t qrtr_their_id, our_next_intent;
++	struct wpss_tx_intent tx[WPSS_TX_INTENTS_MAX];
++	bool tx_req_sent;
++	uint8_t rx_stage[WPSS_RX_BUF_MAX];
++	uint32_t rx_len;
++	uint32_t qrtr_peer;
++	bool qrtr_hello_sent;
++	bool wlfw_up, fw_ready, init_done, cap_ok, devinfo_ok, bdf_ok, mission_ok;
++	uint32_t wlfw_node, wlfw_port;
++	uint16_t qmi_txn;
++	volatile uint32_t qmi_rsp_seq;
++	uint16_t qmi_rsp_msg, qmi_rsp_res, qmi_rsp_err;
++	uint32_t qmi_rsp_len;
++	uint8_t qmi_rsp_buf[1024];
++	uint32_t board_id, chip_id;
++	uint64_t bar0_addr;
++	uint32_t bar0_size;
++} wifi_st;
++
++static inline uint32_t
++w_rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(const volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++w_wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline void
++w_put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
++static inline void
++w_put_le32(uint8_t *p, uint32_t v) {
++	p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
++}
++static inline uint16_t
++w_get_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
++static inline uint32_t
++w_get_le32(const uint8_t *p) {
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++static inline uint64_t
++w_get_le64(const uint8_t *p) { return (uint64_t)w_get_le32(p) | ((uint64_t)w_get_le32(p + 4) << 32); }
++
+ static void
+-ast_wifi_smc(uint64_t r[8])
++w_smc(uint64_t r[8])
+ {
+ 	register uint64_t x0 __asm__("x0") = r[0];
+ 	register uint64_t x1 __asm__("x1") = r[1];
+@@ -70,93 +241,831 @@ ast_wifi_smc(uint64_t r[8])
+ }
+ 
+ static uint64_t
+-ast_wifi_pas_supported(uint64_t pas_id, uint64_t *val_out)
++w_scm(uint32_t cmd, uint32_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out1)
+ {
+-	uint32_t fn = AST_SCM_SMC64_SIP_YIELD | (AST_SCM_SVC_PIL << 8) | AST_SCM_PAS_IS_SUPP;
+-	uint64_t r[8] = { fn, 0x1ULL, pas_id, 0, 0, 0, 0, 0 };
+-	for (unsigned tries = 0; tries < 1000; tries++) {
++	uint32_t fn = AST_SCM_SIP_YIELD | (AST_SCM_SVC_PIL << 8) | cmd;
++	uint64_t r[8] = { fn, arginfo, a0, a1, a2, 0, 0, 0 };
++	for (unsigned tries = 0; tries < 2000; tries++) {
+ 		uint64_t x[8] = { r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7] };
+-		ast_wifi_smc(x);
++		w_smc(x);
+ 		if (x[0] != AST_SCM_INTERRUPTED) {
+-			if (val_out) {
+-				*val_out = x[1];
+-			}
++			if (out1) *out1 = x[1];
+ 			return x[0];
+ 		}
+-		r[0] = AST_SCM_INTERRUPTED;
+-		r[6] = x[6];
+ 	}
+ 	return (uint64_t)-1;
+ }
+ 
+-void
+-sweet_wifi_asteroids_probe(void)
++static int
++w_read_file(const char *path, void **buf_out, size_t *sz_out, size_t max_sz)
+ {
+-	int mode = 0;
+-	if (!sweet_board_asteroids()) {
+-		return;
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (err != 0) return err;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	err = vnode_getattr(vp, &va, ctx);
++	if (err != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_data_size == 0 || va.va_data_size > max_sz) {
++		(void)vnode_close(vp, FREAD, ctx);
++		return err ? err : EINVAL;
+ 	}
+-	PE_parse_boot_argn("sweetwifi_ast", &mode, sizeof(mode));
+-	if (mode <= 0) {
+-		return;
++	size_t sz = (size_t)va.va_data_size;
++	void *buf = kalloc_data(sz, Z_WAITOK);
++	if (!buf) {
++		(void)vnode_close(vp, FREAD, ctx);
++		return ENOMEM;
+ 	}
++	int resid = 0;
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)sz, 0, UIO_SYSSPACE,
++	    IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	(void)vnode_close(vp, FREAD, ctx);
++	if (err != 0 || resid != 0) {
++		kfree_data(buf, sz);
++		return err ? err : EIO;
++	}
++	*buf_out = buf;
++	*sz_out = sz;
++	return 0;
++}
+ 
+-	printf("SWEET WIFI-AST: WCN6750/WPSS Phase 1 probe (mode=%d)\n", mode);
++static bool
++w_aop_send(const char *msg)
++{
++	if (!wifi_st.aop || !wifi_st.ipcc) return false;
++	if (w_rd32(wifi_st.aop, QMP_MAGIC) != QMP_MAGIC_VAL || w_rd32(wifi_st.aop, QMP_VERSION) != 1) {
++		return false;
++	}
++	uint32_t box = w_rd32(wifi_st.aop, QMP_OUR_BOX);
++	uint32_t sz = w_rd32(wifi_st.aop, QMP_OUR_BOX_SIZE);
++	if (box < 0x3cU || sz < 68U || box + sz > 0x400U) return false;
++	if (w_rd32(wifi_st.aop, QMP_OUR_LINK) != QMP_UP) {
++		w_wr32(wifi_st.aop, QMP_THEIR_LINK_ACK, w_rd32(wifi_st.aop, QMP_THEIR_LINK));
++		w_wr32(wifi_st.aop, QMP_OUR_LINK, QMP_UP);
++		w_wr32(wifi_st.ipcc, AST_IPCC_SEND, (AST_IPCC_AOP << 16) | 0U);
++		for (unsigned ms = 0; ms < 1000 && w_rd32(wifi_st.aop, QMP_OUR_LINK_ACK) != QMP_UP; ms++) delay(1000);
++		if (w_rd32(wifi_st.aop, QMP_OUR_LINK_ACK) != QMP_UP) return false;
++		w_wr32(wifi_st.aop, QMP_OUR_CHANNEL, QMP_UP);
++		w_wr32(wifi_st.ipcc, AST_IPCC_SEND, (AST_IPCC_AOP << 16) | 0U);
++		for (unsigned ms = 0; ms < 1000 && w_rd32(wifi_st.aop, QMP_THEIR_CHANNEL) != QMP_UP; ms++) delay(1000);
++		if (w_rd32(wifi_st.aop, QMP_THEIR_CHANNEL) != QMP_UP) return false;
++		w_wr32(wifi_st.aop, QMP_THEIR_CHANNEL_ACK, QMP_UP);
++		w_wr32(wifi_st.ipcc, AST_IPCC_SEND, (AST_IPCC_AOP << 16) | 0U);
++		for (unsigned ms = 0; ms < 1000 && w_rd32(wifi_st.aop, QMP_OUR_CHANNEL_ACK) != QMP_UP; ms++) delay(1000);
++		if (w_rd32(wifi_st.aop, QMP_OUR_CHANNEL_ACK) != QMP_UP) return false;
++	}
++	size_t len = strlen(msg);
++	if (len >= 60) return false;
++	uint32_t mlen = (uint32_t)((len + 3U) & ~3U);
++	for (size_t i = 0; i < mlen; i += 4) {
++		uint32_t w = 0;
++		for (unsigned j = 0; j < 4; j++) {
++			uint8_t c = (i + j < len) ? (uint8_t)msg[i + j] : 0U;
++			w |= (uint32_t)c << (j * 8U);
++		}
++		w_wr32(wifi_st.aop, box + 4U + (uint32_t)i, w);
++	}
++	w_wr32(wifi_st.aop, box, mlen);
++	w_wr32(wifi_st.ipcc, AST_IPCC_SEND, (AST_IPCC_AOP << 16) | 0U);
++	for (unsigned ms = 0; ms < 1000; ms++) {
++		if (w_rd32(wifi_st.aop, box) == 0) return true;
++		delay(1000);
++	}
++	return false;
++}
+ 
+-	uint64_t pas_val = 0, pas_rc;
+-	const uint64_t pas_try[] = { AST_PAS_ID_WPSS, 15ULL, AST_PAS_ID_WPSS_ALT };
+-	for (unsigned k = 0; k < sizeof(pas_try) / sizeof(pas_try[0]); k++) {
+-		pas_val = 0;
+-		pas_rc = ast_wifi_pas_supported(pas_try[k], &pas_val);
+-		printf("SWEET WIFI-AST: SCM PAS_IS_SUPPORTED(%llu) -> status=%#llx supported=%llu\n",
+-		    (unsigned long long)pas_try[k], (unsigned long long)pas_rc, (unsigned long long)pas_val);
++static bool
++w_smem_find_part(void)
++{
++	uint32_t magic = w_rd32(wifi_st.smem, (uint32_t)AST_SMEM_TOC_OFF);
++	uint32_t n = w_rd32(wifi_st.smem, (uint32_t)AST_SMEM_TOC_OFF + 8U);
++	if (magic != AST_SMEM_TOC_MAGIC || n > 32U) return false;
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t e = (uint32_t)AST_SMEM_TOC_OFF + 32U + i * 48U;
++		uint32_t off = w_rd32(wifi_st.smem, e + 0U);
++		uint32_t sz = w_rd32(wifi_st.smem, e + 4U);
++		uint32_t hosts = w_rd32(wifi_st.smem, e + 12U);
++		uint16_t h0 = (uint16_t)(hosts & 0xffffU), h1 = (uint16_t)(hosts >> 16);
++		uint32_t cl = w_rd32(wifi_st.smem, e + 16U);
++		if ((h0 == AST_HOST_APPS && h1 == AST_HOST_WPSS) || (h0 == AST_HOST_WPSS && h1 == AST_HOST_APPS)) {
++			if (off + sz <= AST_SMEM_SIZE && sz >= 0x4000U) {
++				wifi_st.part_off = off;
++				wifi_st.part_size = sz;
++				wifi_st.cacheline = cl ? cl : 64U;
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++static bool
++w_smem_find_item(uint16_t item_id, uint32_t *off_out, uint32_t *sz_out)
++{
++	uint32_t p = wifi_st.part_off;
++	if (!p || w_rd32(wifi_st.smem, p) != AST_SMEM_PART_MAGIC) return false;
++	uint32_t free_unc = w_rd32(wifi_st.smem, p + 16U);
++	uint32_t free_cac = w_rd32(wifi_st.smem, p + 20U);
++	/* Uncached side (from +32 upward) */
++	uint32_t cur = 32U;
++	for (unsigned k = 0; k < 256 && cur + 16U <= free_unc && cur + 16U <= wifi_st.part_size; k++) {
++		uint32_t w0 = w_rd32(wifi_st.smem, p + cur);
++		uint32_t sz = w_rd32(wifi_st.smem, p + cur + 4U);
++		uint32_t pad = w_rd32(wifi_st.smem, p + cur + 8U) & 0xffffU;
++		if ((w0 & 0xffffU) != AST_SMEM_ITEM_MAGIC || sz > wifi_st.part_size) break;
++		if ((w0 >> 16) == item_id) {
++			if (off_out) *off_out = p + cur + 16U;
++			if (sz_out) *sz_out = (sz >= pad) ? (sz - pad) : sz;
++			return true;
++		}
++		cur += 16U + sz;
++	}
++	/* Cached side (from top downward) */
++	cur = wifi_st.part_size;
++	for (unsigned k = 0; k < 256 && cur >= free_cac + 16U; k++) {
++		uint32_t hdr = cur - 16U;
++		uint32_t w0 = w_rd32(wifi_st.smem, p + hdr);
++		uint32_t sz = w_rd32(wifi_st.smem, p + hdr + 4U);
++		uint32_t pad_hdr = w_rd32(wifi_st.smem, p + hdr + 8U) >> 16;
++		uint32_t pad_dat = w_rd32(wifi_st.smem, p + hdr + 8U) & 0xffffU;
++		if ((w0 & 0xffffU) != AST_SMEM_ITEM_MAGIC || sz > hdr) break;
++		uint32_t data_off = hdr - sz;
++		if ((w0 >> 16) == item_id) {
++			if (off_out) *off_out = p + data_off + pad_hdr;
++			if (sz_out) *sz_out = (sz >= pad_dat) ? (sz - pad_dat) : sz;
++			return true;
++		}
++		cur = data_off;
++	}
++	return false;
++}
++
++static bool
++w_smem_ensure_item(uint16_t item_id, uint32_t req_sz, uint32_t *off_out, uint32_t *sz_out)
++{
++	if (w_smem_find_item(item_id, off_out, sz_out)) return true;
++	if (!wifi_st.hwlock || !wifi_st.part_off) return false;
++	for (unsigned i = 0; i < 10000; i++) {
++		w_wr32(wifi_st.hwlock, AST_HWLOCK_SMEM_OFF, 1U);
++		if (w_rd32(wifi_st.hwlock, AST_HWLOCK_SMEM_OFF) == 1U) break;
++		delay(10);
++	}
++	bool ok = w_smem_find_item(item_id, off_out, sz_out);
++	if (!ok) {
++		uint32_t p = wifi_st.part_off;
++		uint32_t free_unc = w_rd32(wifi_st.smem, p + 16U);
++		uint32_t free_cac = w_rd32(wifi_st.smem, p + 20U);
++		uint32_t aligned = (req_sz + 7U) & ~7U;
++		uint32_t pad = aligned - req_sz;
++		if (free_unc + 16U + aligned <= free_cac) {
++			w_wr32(wifi_st.smem, p + free_unc + 0U, AST_SMEM_ITEM_MAGIC | ((uint32_t)item_id << 16));
++			w_wr32(wifi_st.smem, p + free_unc + 4U, aligned);
++			w_wr32(wifi_st.smem, p + free_unc + 8U, pad);
++			w_wr32(wifi_st.smem, p + free_unc + 12U, 0U);
++			for (uint32_t z = 0; z < aligned; z += 4) w_wr32(wifi_st.smem, p + free_unc + 16U + z, 0U);
++			w_wr32(wifi_st.smem, p + 16U, free_unc + 16U + aligned);
++			if (off_out) *off_out = p + free_unc + 16U;
++			if (sz_out) *sz_out = req_sz;
++			ok = true;
++		}
++	}
++	w_wr32(wifi_st.hwlock, AST_HWLOCK_SMEM_OFF, 0U);
++	return ok;
++}
++
++static bool
++w_smp2p_init(void)
++{
++	if (!w_smem_ensure_item(ITEM_SMP2P_OURS, (uint32_t)sizeof(struct wpss_smp2p), &wifi_st.smp2p_our_off, NULL)) {
++		return false;
++	}
++	volatile uint8_t *p = (volatile uint8_t *)(wifi_st.smem + wifi_st.smp2p_our_off);
++	for (uint32_t i = 0; i < sizeof(struct wpss_smp2p); i += 4) w_wr32(wifi_st.smem, wifi_st.smp2p_our_off + i, 0U);
++	w_wr32(wifi_st.smem, wifi_st.smp2p_our_off + 4U, SMP2P_VERSION | (SMP2P_RESTART_ACKS << 24));
++	w_wr32(wifi_st.smem, wifi_st.smp2p_our_off + 8U, (AST_HOST_APPS) | (AST_HOST_WPSS << 16));
++	w_wr32(wifi_st.smem, wifi_st.smp2p_our_off + 12U, 16U | (1U << 16));
++	const char ename[16] = "master-kernel";
++	for (unsigned i = 0; i < 16; i++) p[20U + i] = (uint8_t)ename[i];
++	__asm__ volatile ("dsb sy" ::: "memory");
++	w_wr32(wifi_st.smem, wifi_st.smp2p_our_off + 0U, SMP2P_MAGIC);
++	wifi_st.smp2p_ok = true;
++	return true;
++}
++
++static void
++w_smp2p_poll(void)
++{
++	if (!wifi_st.smp2p_ok) return;
++	uint32_t sz = 0;
++	if (!wifi_st.smp2p_their_off && !w_smem_find_item(ITEM_SMP2P_THEIRS, &wifi_st.smp2p_their_off, &sz)) return;
++	if (w_rd32(wifi_st.smem, wifi_st.smp2p_their_off) != SMP2P_MAGIC) return;
++	uint32_t tf = w_rd32(wifi_st.smem, wifi_st.smp2p_their_off + 16U);
++	uint32_t of = w_rd32(wifi_st.smem, wifi_st.smp2p_our_off + 16U);
++	if (((tf & SMP2P_RESTART_DONE) != 0) != ((of & SMP2P_RESTART_ACK) != 0)) {
++		of = (tf & SMP2P_RESTART_DONE) ? (of | SMP2P_RESTART_ACK) : (of & ~SMP2P_RESTART_ACK);
++		w_wr32(wifi_st.smem, wifi_st.smp2p_our_off + 16U, of);
++		w_wr32(wifi_st.ipcc, AST_IPCC_SEND, (AST_IPCC_WPSS << 16) | AST_IPCC_SIG_SMP2P);
++	}
++}
++
++static void
++w_glink_send_cmd(uint16_t cmd, uint16_t p1, uint32_t p2, const void *more, uint32_t more_len)
++{
++	struct wpss_glink_msg msg = { cmd, p1, p2 };
++	uint32_t head = w_rd32(wifi_st.smem, wifi_st.desc_off + 4U);
++	uint32_t tail = w_rd32(wifi_st.smem, wifi_st.desc_off + 0U);
++	uint32_t qsz = wifi_st.our_q_sz;
++	if (!qsz || head >= qsz || tail >= qsz) return;
++	uint32_t room = (tail <= head) ? (qsz - head + tail) : (tail - head);
++	uint32_t tot = (uint32_t)sizeof(msg) + more_len;
++	uint32_t padded = (tot + 7U) & ~7U;
++	if (room < padded + 16U) return;
++	volatile uint8_t *q = (volatile uint8_t *)(wifi_st.smem + wifi_st.our_q_off);
++	for (uint32_t i = 0; i < padded; i++) {
++		uint8_t b = 0;
++		if (i < sizeof(msg)) b = ((const uint8_t *)&msg)[i];
++		else if (i < tot) b = ((const uint8_t *)more)[i - sizeof(msg)];
++		q[(head + i) % qsz] = b;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	w_wr32(wifi_st.smem, wifi_st.desc_off + 4U, (head + padded) % qsz);
++	w_wr32(wifi_st.ipcc, AST_IPCC_SEND, (AST_IPCC_WPSS << 16) | AST_IPCC_SIG_GLINK);
++}
++
++static void w_glink_pump(void);
++
++static int
++w_glink_try_send(const void *data, uint32_t len)
++{
++	if (!wifi_st.qrtr_open || !wifi_st.qrtr_acked || len == 0 || len > WPSS_RX_BUF_MAX) return ENXIO;
++	int slot = -1;
++	for (unsigned i = 0; i < WPSS_TX_INTENTS_MAX; i++) {
++		if (wifi_st.tx[i].id != 0 && !wifi_st.tx[i].busy && wifi_st.tx[i].sz >= len) {
++			slot = (int)i;
++			break;
++		}
+ 	}
++	if (slot < 0) {
++		if (!wifi_st.tx_req_sent) {
++			uint32_t want = len < 1024U ? 1024U : len;
++			wifi_st.tx_req_sent = true;
++			w_glink_send_cmd(GLINK_INTENT_REQ, 1U, want, NULL, 0);
++		}
++		return EAGAIN;
++	}
++	uint8_t *buf = kalloc_data(8U + len, Z_WAITOK);
++	if (!buf) return ENOMEM;
++	w_put_le32(buf + 0, len);
++	w_put_le32(buf + 4, 0U);
++	memcpy(buf + 8, data, len);
++	wifi_st.tx[slot].busy = true;
++	w_glink_send_cmd(GLINK_DATA, 1U, wifi_st.tx[slot].id, buf, 8U + len);
++	kfree_data(buf, 8U + len);
++	return 0;
++}
++
++static int
++w_qrtr_send(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port,
++    const void *data, uint32_t len, bool nonblocking)
++{
++	if (len == 0 || len > WPSS_RX_BUF_MAX - 64U) return EMSGSIZE;
++	uint32_t padded = (len + 3U) & ~3U;
++	uint32_t tot = (uint32_t)sizeof(struct wpss_qrtr_hdr) + padded;
++	uint8_t *pkt = kalloc_data(tot, Z_WAITOK | Z_ZERO);
++	if (!pkt) return ENOMEM;
++	struct wpss_qrtr_hdr *h = (struct wpss_qrtr_hdr *)pkt;
++	h->ver = QRTR_VER1;
++	h->type = type;
++	h->src_node = QRTR_US;
++	h->src_port = from_port;
++	h->size = len;
++	h->dst_node = to_node;
++	h->dst_port = to_port;
++	memcpy(pkt + sizeof(*h), data, len);
++	int err = ENXIO;
++	if (nonblocking) {
++		err = w_glink_try_send(pkt, tot);
++	} else {
++		for (unsigned t = 0; t < 100; t++) {
++			err = w_glink_try_send(pkt, tot);
++			if (err != EAGAIN) break;
++			delay_for_interval(2, NSEC_PER_MSEC);
++			w_glink_pump();
++		}
++	}
++	kfree_data(pkt, tot);
++	return err;
++}
++
++static void
++w_wlfw_rx(const uint8_t *data, uint32_t len)
++{
++	if (len < 7U) return;
++	uint8_t flags = data[0];
++	uint16_t msg_id = w_get_le16(data + 3);
++	uint16_t msg_len = w_get_le16(data + 5);
++	if (7U + msg_len > len) msg_len = (uint16_t)(len - 7U);
+ 
+-	uint64_t g_sw_pa = AST_TLMM_BASE + (uint64_t)AST_BT_SW_CTRL_GPIO * 0x1000ULL;
+-	uint64_t g_rst_pa = AST_TLMM_BASE + (uint64_t)AST_BT_RESET_GPIO * 0x1000ULL;
+-	vm_offset_t g_sw_pg = ml_io_map((vm_offset_t)(g_sw_pa & ~0x3fffULL), 0x4000);
+-	vm_offset_t g_rst_pg = ml_io_map((vm_offset_t)(g_rst_pa & ~0x3fffULL), 0x4000);
+-	if (g_sw_pg && g_rst_pg) {
+-		vm_offset_t g_sw = g_sw_pg + (vm_offset_t)(g_sw_pa & 0x3fffULL);
+-		vm_offset_t g_rst = g_rst_pg + (vm_offset_t)(g_rst_pa & 0x3fffULL);
+-		printf("SWEET WIFI-AST: BT gpio45(sw_ctrl) cfg=0x%x io=0x%x; gpio53(rst) cfg=0x%x io=0x%x\n",
+-		    *(const volatile uint32_t *)g_sw, *(const volatile uint32_t *)(g_sw + 4),
+-		    *(const volatile uint32_t *)g_rst, *(const volatile uint32_t *)(g_rst + 4));
++	if (flags == 0x04U) {
++		if (msg_id == WLFW_FW_READY_IND) {
++			wifi_st.fw_ready = true;
++			printf("SWEET WIFI-AST: WLFW FW_READY_IND\n");
++		} else if (msg_id == WLFW_FW_INIT_DONE_IND) {
++			wifi_st.init_done = true;
++			printf("SWEET WIFI-AST: WLFW FW_INIT_DONE_IND\n");
++		} else {
++			printf("SWEET WIFI-AST: WLFW IND msg=%#x len=%u\n", msg_id, msg_len);
++		}
++		return;
++	}
++	if (flags == 0x02U) {
++		uint16_t res = 1, err = 1;
++		uint32_t off = 7U, end = 7U + msg_len;
++		while (off + 3U <= end) {
++			uint8_t t = data[off];
++			uint16_t tl = w_get_le16(data + off + 1);
++			off += 3U;
++			if (off + tl > end) break;
++			if (t == 0x02U && tl >= 4U) {
++				res = w_get_le16(data + off);
++				err = w_get_le16(data + off + 2);
++			}
++			off += tl;
++		}
++		wifi_st.qmi_rsp_msg = msg_id;
++		wifi_st.qmi_rsp_res = res;
++		wifi_st.qmi_rsp_err = err;
++		wifi_st.qmi_rsp_len = msg_len < sizeof(wifi_st.qmi_rsp_buf) ? msg_len : (uint32_t)sizeof(wifi_st.qmi_rsp_buf);
++		memcpy(wifi_st.qmi_rsp_buf, data + 7U, wifi_st.qmi_rsp_len);
++		__atomic_add_fetch(&wifi_st.qmi_rsp_seq, 1U, __ATOMIC_RELEASE);
+ 	}
++}
+ 
+-	vm_offset_t smem_va = ml_io_map((vm_offset_t)AST_SMEM_PA, (vm_size_t)AST_SMEM_SIZE);
+-	if (smem_va == 0) {
+-		printf("SWEET WIFI-AST: ml_io_map(SMEM 0x%llx) failed\n", (unsigned long long)AST_SMEM_PA);
++static void
++w_qrtr_input(const uint8_t *data, uint32_t len)
++{
++	if (len < 16U) return;
++	uint32_t ver = w_get_le32(data);
++	uint32_t type = 0, sn = 0, sp = 0, cfm = 0, sz = 0, dn = 0, dp = 0, at = 0;
++	if (ver == QRTR_VER1 && len >= 32U) {
++		type = w_get_le32(data + 4); sn = w_get_le32(data + 8); sp = w_get_le32(data + 12);
++		cfm = w_get_le32(data + 16); sz = w_get_le32(data + 20);
++		dn = w_get_le32(data + 24); dp = w_get_le32(data + 28);
++		at = 32U;
++	} else if ((ver & 0xffU) == 2U) {
++		type = (ver >> 8) & 0xffU; cfm = (ver >> 16) & 1U;
++		uint32_t opt = (ver >> 24) & 0xffU;
++		sn = w_get_le16(data + 4); sp = w_get_le16(data + 6);
++		dn = w_get_le16(data + 8); dp = w_get_le16(data + 10);
++		if (sp == 0xfffeU) sp = QRTR_CONTROL;
++		if (dp == 0xfffeU) dp = QRTR_CONTROL;
++		sz = w_get_le32(data + 12);
++		at = 16U + opt;
++	} else {
+ 		return;
+ 	}
++	if (at > len || sz > len - at) return;
++	if (!wifi_st.qrtr_peer) wifi_st.qrtr_peer = sn;
++	if (type == QRTR_RESUME_TX) return;
++	if (cfm) {
++		struct wpss_qrtr_ctrl r = { QRTR_RESUME_TX, { dn, dp, 0, 0 } };
++		(void)w_qrtr_send(QRTR_RESUME_TX, dp, sn, sp, &r, sizeof(r), true);
++	}
++	if (dp == QRTR_CONTROL || type == QRTR_HELLO || type == QRTR_BYE ||
++	    type == QRTR_NEW_SERVER || type == QRTR_DEL_SERVER) {
++		struct wpss_qrtr_ctrl c = { 0 };
++		memcpy(&c, data + at, sz < sizeof(c) ? sz : sizeof(c));
++		if (c.cmd == QRTR_HELLO && !wifi_st.qrtr_hello_sent) {
++			wifi_st.qrtr_hello_sent = true;
++			struct wpss_qrtr_ctrl h = { QRTR_HELLO, { 0, 0, 0, 0 } };
++			(void)w_qrtr_send(QRTR_HELLO, QRTR_CONTROL, sn, QRTR_CONTROL, &h, sizeof(h), true);
++			struct wpss_qrtr_ctrl lk = { QRTR_NEW_LOOKUP, { QMI_WLFW_SVC, 0, 0, 0 } };
++			(void)w_qrtr_send(QRTR_NEW_LOOKUP, QRTR_CONTROL, sn, QRTR_CONTROL, &lk, sizeof(lk), true);
++			printf("SWEET WIFI-AST: QRTR hello with WPSS node %u\n", sn);
++		} else if (c.cmd == QRTR_NEW_SERVER && c.w[0] == QMI_WLFW_SVC) {
++			wifi_st.wlfw_up = true;
++			wifi_st.wlfw_node = c.w[2];
++			wifi_st.wlfw_port = c.w[3];
++			printf("SWEET WIFI-AST: QRTR WLFW service 0x45 at node %u port %u\n",
++			    wifi_st.wlfw_node, wifi_st.wlfw_port);
++		}
++		return;
++	}
++	if (type == QRTR_DATA && dp == QRTR_PORT_WLFW) {
++		w_wlfw_rx(data + at, sz);
++	}
++}
+ 
+-	const volatile struct ast_smem_ptable *toc =
+-	    (const volatile struct ast_smem_ptable *)(smem_va + AST_SMEM_TOC_OFF);
+-	uint32_t magic = toc->magic;
+-	uint32_t ver = toc->version;
+-	uint32_t nent = toc->num_entries;
+-	printf("SWEET WIFI-AST: SMEM@0x%llx TOC magic=0x%08x ver=%u entries=%u\n",
+-	    (unsigned long long)AST_SMEM_PA, magic, ver, nent);
+-
+-	if (magic == AST_SMEM_TOC_MAGIC && nent <= 32) {
+-		for (uint32_t i = 0; i < nent; i++) {
+-			uint16_t h0 = toc->entry[i].host0;
+-			uint16_t h1 = toc->entry[i].host1;
+-			uint32_t off = toc->entry[i].offset;
+-			uint32_t sz = toc->entry[i].size;
+-			if (sz == 0) {
+-				continue;
++static void
++w_glink_pump(void)
++{
++	if (!wifi_st.their_q_sz) return;
++	volatile uint8_t *q = (volatile uint8_t *)(wifi_st.smem + wifi_st.their_q_off);
++	uint32_t qsz = wifi_st.their_q_sz;
++	for (unsigned iter = 0; iter < 64; iter++) {
++		uint32_t head = w_rd32(wifi_st.smem, wifi_st.desc_off + 12U);
++		uint32_t tail = w_rd32(wifi_st.smem, wifi_st.desc_off + 8U);
++		if (head >= qsz || tail >= qsz) break;
++		uint32_t avail = (head >= tail) ? (head - tail) : (qsz - tail + head);
++		if (avail < 8U) break;
++		struct wpss_glink_msg m;
++		for (uint32_t i = 0; i < 8; i++) ((uint8_t *)&m)[i] = q[(tail + i) % qsz];
++		uint32_t piece = 0, iid = 0;
++		if (m.cmd == GLINK_DATA || m.cmd == GLINK_DATA_MORE) {
++			if (avail < 16U) break;
++			uint32_t w[2];
++			for (uint32_t i = 0; i < 8; i++) ((uint8_t *)w)[i] = q[(tail + 8 + i) % qsz];
++			piece = w[0];
++			iid = m.p2;
++		}
++		uint64_t whole = 8ULL;
++		if (m.cmd == GLINK_OPEN) whole += m.p2;
++		else if (m.cmd == GLINK_INTENT) whole += 8ULL * m.p2;
++		else if (m.cmd == GLINK_DATA || m.cmd == GLINK_DATA_MORE) whole = 16ULL + piece;
++		uint32_t padded = (uint32_t)((whole + 7ULL) & ~7ULL);
++		if (padded > qsz || avail < padded) break;
++
++		if (m.cmd == GLINK_VERSION) {
++			w_glink_send_cmd(GLINK_VERSION_ACK, m.p1, m.p2 & 1U, NULL, 0);
++			if (!wifi_st.glink_up) {
++				wifi_st.glink_up = true;
++				wifi_st.our_next_intent = 10U;
++				w_glink_send_cmd(GLINK_OPEN, 1U, 7U, "IPCRTR", 7U);
++				printf("SWEET WIFI-AST: WPSS GLINK up, opening IPCRTR\n");
++			}
++		} else if (m.cmd == GLINK_OPEN) {
++			char name[33];
++			uint32_t n = m.p2 < 32 ? m.p2 : 32;
++			for (uint32_t i = 0; i < n; i++) name[i] = (char)q[(tail + 8 + i) % qsz];
++			name[n] = '\0';
++			w_glink_send_cmd(GLINK_OPEN_ACK, m.p1, 0, NULL, 0);
++			if (strcmp(name, "IPCRTR") == 0) {
++				wifi_st.qrtr_their_id = m.p1;
++				wifi_st.qrtr_open = true;
++				uint32_t intents[12];
++				for (uint32_t k = 0; k < 6; k++) {
++					intents[k * 2 + 0] = 4096U;
++					intents[k * 2 + 1] = ++wifi_st.our_next_intent;
++				}
++				w_glink_send_cmd(GLINK_INTENT, 1U, 6U, intents, sizeof(intents));
+ 			}
+-			/* Log APSS (host 0) partitions: WPSS is host 13, ADSP is host 2, MPSS is host 1 */
+-			if (h0 == 0 || h1 == 0) {
+-				printf("SWEET WIFI-AST: SMEM part[%u] hosts=(%u,%u) off=0x%x sz=0x%x\n",
+-				    i, h0, h1, off, sz);
+-				if ((h0 == 13 || h1 == 13) && off + 0x20 <= AST_SMEM_SIZE) {
+-					const volatile uint32_t *p = (const volatile uint32_t *)(smem_va + off);
+-					printf("SWEET WIFI-AST: WPSS SMEM words[0..3]=0x%08x 0x%08x 0x%08x 0x%08x\n",
+-					    p[0], p[1], p[2], p[3]);
++		} else if (m.cmd == GLINK_OPEN_ACK) {
++			if (m.p1 == 1U) wifi_st.qrtr_acked = true;
++		} else if (m.cmd == GLINK_INTENT_REQ_ACK) {
++			wifi_st.tx_req_sent = false;
++		} else if (m.cmd == GLINK_INTENT && m.p2 > 0) {
++			for (uint32_t i = 0; i < m.p2; i++) {
++				uint32_t iw[2];
++				for (uint32_t b = 0; b < 8; b++) ((uint8_t *)iw)[b] = q[(tail + 8 + i * 8 + b) % qsz];
++				if (m.p1 == wifi_st.qrtr_their_id) {
++					for (unsigned s = 0; s < WPSS_TX_INTENTS_MAX; s++) {
++						if (wifi_st.tx[s].id == 0) {
++							wifi_st.tx[s].sz = iw[0];
++							wifi_st.tx[s].id = iw[1];
++							wifi_st.tx[s].busy = false;
++							break;
++						}
++					}
+ 				}
+ 			}
++		} else if (m.cmd == GLINK_INTENT_REQ && m.p1 == wifi_st.qrtr_their_id) {
++			uint32_t iw[2] = { m.p2, ++wifi_st.our_next_intent };
++			w_glink_send_cmd(GLINK_INTENT_REQ_ACK, 1U, 1U, NULL, 0);
++			w_glink_send_cmd(GLINK_INTENT, 1U, 1U, iw, sizeof(iw));
++		} else if (m.cmd == GLINK_DONE || m.cmd == GLINK_DONE_REUSE) {
++			for (unsigned s = 0; s < WPSS_TX_INTENTS_MAX; s++) {
++				if (wifi_st.tx[s].id == m.p2) {
++					wifi_st.tx[s].busy = false;
++					if (m.cmd == GLINK_DONE) { wifi_st.tx[s].id = 0; wifi_st.tx[s].sz = 0; }
++					break;
++				}
++			}
++		} else if (m.cmd == GLINK_READ_NOTIFY) {
++			w_wr32(wifi_st.ipcc, AST_IPCC_SEND, (AST_IPCC_WPSS << 16) | AST_IPCC_SIG_GLINK);
++		} else if ((m.cmd == GLINK_DATA || m.cmd == GLINK_DATA_MORE) && m.p1 == wifi_st.qrtr_their_id) {
++			if (wifi_st.rx_len + piece <= WPSS_RX_BUF_MAX) {
++				for (uint32_t i = 0; i < piece; i++) wifi_st.rx_stage[wifi_st.rx_len + i] = q[(tail + 16 + i) % qsz];
++				wifi_st.rx_len += piece;
++			} else {
++				wifi_st.rx_len = 0;
++			}
++			if (m.cmd == GLINK_DATA) {
++				uint32_t flen = wifi_st.rx_len;
++				wifi_st.rx_len = 0;
++				if (flen > 0) w_qrtr_input(wifi_st.rx_stage, flen);
++			}
++			w_glink_send_cmd(GLINK_DONE_REUSE, 1U, iid, NULL, 0);
+ 		}
++		w_wr32(wifi_st.smem, wifi_st.desc_off + 8U, (tail + padded) % qsz);
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++}
++
++static bool
++w_wlfw_ask(uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len, unsigned timeout_ms)
++{
++	uint32_t tot = 7U + tlv_len;
++	uint8_t *qmi = kalloc_data(tot, Z_WAITOK);
++	if (!qmi) return false;
++	qmi[0] = 0x00U;
++	w_put_le16(qmi + 1, ++wifi_st.qmi_txn);
++	w_put_le16(qmi + 3, msg_id);
++	w_put_le16(qmi + 5, tlv_len);
++	if (tlv_len && tlvs) memcpy(qmi + 7, tlvs, tlv_len);
++	uint32_t before = __atomic_load_n(&wifi_st.qmi_rsp_seq, __ATOMIC_ACQUIRE);
++	int err = w_qrtr_send(QRTR_DATA, QRTR_PORT_WLFW, wifi_st.wlfw_node, wifi_st.wlfw_port, qmi, tot, false);
++	kfree_data(qmi, tot);
++	if (err != 0) return false;
++	for (unsigned ms = 0; ms < timeout_ms; ms += 5U) {
++		w_smp2p_poll();
++		w_glink_pump();
++		if (__atomic_load_n(&wifi_st.qmi_rsp_seq, __ATOMIC_ACQUIRE) != before &&
++		    wifi_st.qmi_rsp_msg == msg_id) {
++			return wifi_st.qmi_rsp_res == 0;
++		}
++		delay_for_interval(5, NSEC_PER_MSEC);
++	}
++	return false;
++}
++
++static bool
++w_wlfw_send_bdf(const char *path, uint8_t bdf_type, uint32_t board_id)
++{
++	void *buf = NULL;
++	size_t sz = 0;
++	if (w_read_file(path, &buf, &sz, 256U * 1024U) != 0 || sz < 4U) {
++		printf("SWEET WIFI-AST: BDF %s not found\n", path);
++		return false;
++	}
++	uint8_t *req = kalloc_data(WLFW_BDF_CHUNK + 64U, Z_WAITOK);
++	if (!req) { kfree_data(buf, sz); return false; }
++	const uint8_t *p = (const uint8_t *)buf;
++	uint32_t left = (uint32_t)sz, seg = 0;
++	bool ok = true;
++	while (left > 0) {
++		uint32_t chunk = left > WLFW_BDF_CHUNK ? WLFW_BDF_CHUNK : left;
++		uint8_t end = (left <= WLFW_BDF_CHUNK) ? 1U : 0U;
++		uint32_t o = 0;
++		req[o++] = 0x01U; w_put_le16(req + o, 1U); o += 2; req[o++] = 1U;
++		req[o++] = 0x10U; w_put_le16(req + o, 4U); o += 2; w_put_le32(req + o, board_id); o += 4;
++		req[o++] = 0x11U; w_put_le16(req + o, 4U); o += 2; w_put_le32(req + o, left); o += 4;
++		req[o++] = 0x12U; w_put_le16(req + o, 4U); o += 2; w_put_le32(req + o, seg); o += 4;
++		req[o++] = 0x13U; w_put_le16(req + o, (uint16_t)(2U + chunk)); o += 2;
++		w_put_le16(req + o, (uint16_t)chunk); o += 2;
++		memcpy(req + o, p, chunk); o += chunk;
++		req[o++] = 0x14U; w_put_le16(req + o, 1U); o += 2; req[o++] = end;
++		req[o++] = 0x15U; w_put_le16(req + o, 1U); o += 2; req[o++] = bdf_type;
++		if (!w_wlfw_ask(WLFW_BDF_DOWNLOAD_REQ, req, (uint16_t)o, 3000U)) {
++			printf("SWEET WIFI-AST: BDF %s failed at seg %u (res=%u err=%#x)\n",
++			    path, seg, wifi_st.qmi_rsp_res, wifi_st.qmi_rsp_err);
++			ok = false;
++			break;
++		}
++		p += chunk;
++		left -= chunk;
++		seg++;
++	}
++	kfree_data(req, WLFW_BDF_CHUNK + 64U);
++	kfree_data(buf, sz);
++	if (ok) printf("SWEET WIFI-AST: BDF %s loaded (%zu bytes, %u segs)\n", path, sz, seg);
++	return ok;
++}
++
++static bool
++w_pas_load_wpss(void)
++{
++	void *mdt = NULL;
++	size_t mdt_sz = 0;
++	for (unsigned s = 0; s < 30; s++) {
++		if (w_read_file("/private/var/db/fw/qca6750/wpss.mdt", &mdt, &mdt_sz, 256U * 1024U) == 0) break;
++		delay_for_interval(500, NSEC_PER_MSEC);
++	}
++	if (!mdt || mdt_sz < 52U) {
++		printf("SWEET WIFI-AST: /private/var/db/fw/qca6750/wpss.mdt missing\n");
++		return false;
++	}
++	const uint8_t *e = (const uint8_t *)mdt;
++	bool is64 = (e[4] == 2U);
++	uint16_t phnum = is64 ? w_get_le16(e + 56) : w_get_le16(e + 44);
++	uint16_t phent = is64 ? w_get_le16(e + 54) : w_get_le16(e + 42);
++	uint64_t phoff = is64 ? w_get_le64(e + 32) : (uint64_t)w_get_le32(e + 28);
++	if (phnum == 0 || phoff + (uint64_t)phnum * phent > mdt_sz) {
++		kfree_data(mdt, mdt_sz);
++		return false;
++	}
++	uint64_t min_pa = ~0ULL;
++	for (uint16_t i = 0; i < phnum; i++) {
++		const uint8_t *ph = e + phoff + (uint64_t)i * phent;
++		uint32_t ptype = w_get_le32(ph + 0);
++		uint32_t pflags = is64 ? w_get_le32(ph + 4) : w_get_le32(ph + 24);
++		uint64_t ppaddr = is64 ? w_get_le64(ph + 24) : (uint64_t)w_get_le32(ph + 12);
++		uint64_t pmemsz = is64 ? w_get_le64(ph + 40) : (uint64_t)w_get_le32(ph + 20);
++		if (ptype == 1U && pmemsz > 0 && ((pflags >> 24) & 7U) != 2U && ppaddr < min_pa) min_pa = ppaddr;
++	}
++	if (min_pa == ~0ULL) { kfree_data(mdt, mdt_sz); return false; }
++
++	vm_offset_t wmem = ml_io_map_wcomb((vm_offset_t)WPSS_MEM_PA, (vm_size_t)WPSS_MEM_SIZE);
++	if (!wmem) { kfree_data(mdt, mdt_sz); return false; }
++	bzero((void *)wmem, (size_t)WPSS_MEM_SIZE);
++
++	for (uint16_t i = 0; i < phnum; i++) {
++		const uint8_t *ph = e + phoff + (uint64_t)i * phent;
++		uint32_t ptype = w_get_le32(ph + 0);
++		uint32_t pflags = is64 ? w_get_le32(ph + 4) : w_get_le32(ph + 24);
++		uint64_t ppaddr = is64 ? w_get_le64(ph + 24) : (uint64_t)w_get_le32(ph + 12);
++		uint64_t pfilesz = is64 ? w_get_le64(ph + 32) : (uint64_t)w_get_le32(ph + 16);
++		uint64_t pmemsz = is64 ? w_get_le64(ph + 40) : (uint64_t)w_get_le32(ph + 20);
++		if (ptype != 1U || pmemsz == 0 || ((pflags >> 24) & 7U) == 2U) continue;
++		uint64_t rel = ppaddr - min_pa;
++		if (rel + pmemsz > WPSS_MEM_SIZE) continue;
++		if (pfilesz > 0) {
++			char spath[96];
++			snprintf(spath, sizeof(spath), "/private/var/db/fw/qca6750/wpss.b%02u", i);
++			void *sb = NULL;
++			size_t ss = 0;
++			if (w_read_file(spath, &sb, &ss, (size_t)pfilesz + 4096U) == 0) {
++				size_t cpy = ss < pfilesz ? ss : (size_t)pfilesz;
++				memcpy((void *)(wmem + (vm_offset_t)rel), sb, cpy);
++				kfree_data(sb, ss);
++			}
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	/* Copy MDT to a physically contiguous page-aligned buffer for TrustZone PAS_INIT_IMAGE */
++	uint8_t *mdt_dma = kalloc_data(mdt_sz + 0x4000U, Z_WAITOK);
++	if (!mdt_dma) { kfree_data(mdt, mdt_sz); return false; }
++	vm_offset_t mdt_va = ((vm_offset_t)mdt_dma + 0x3fffU) & ~(vm_offset_t)0x3fffU;
++	memcpy((void *)mdt_va, mdt, mdt_sz);
++	sweet_dma_sync_va((const void *)mdt_va, mdt_sz);
++	uint64_t mdt_pa = ((uint64_t)pmap_find_phys(kernel_pmap, mdt_va) << 14) | (mdt_va & 0x3fffU);
++
++	uint64_t rc = w_scm(AST_SCM_PAS_INIT_IMG, 0x22U, WPSS_PAS_ID, mdt_pa, 0, NULL);
++	printf("SWEET WIFI-AST: PAS_INIT_IMAGE(6, %#llx) -> %#llx\n", mdt_pa, rc);
++	kfree_data(mdt_dma, mdt_sz + 0x4000U);
++	kfree_data(mdt, mdt_sz);
++	if (rc != 0) return false;
++
++	rc = w_scm(AST_SCM_PAS_MEM_SETUP, 0x03U, WPSS_PAS_ID, WPSS_MEM_PA, WPSS_MEM_SIZE, NULL);
++	printf("SWEET WIFI-AST: PAS_MEM_SETUP(6, %#llx+%#llx) -> %#llx\n", WPSS_MEM_PA, WPSS_MEM_SIZE, rc);
++	if (rc != 0) return false;
++
++	(void)w_aop_send("{class: image, res: load_state, name: wpss, val: on}");
++	rc = w_scm(AST_SCM_PAS_AUTH_RESET, 0x01U, WPSS_PAS_ID, 0, 0, NULL);
++	printf("SWEET WIFI-AST: PAS_AUTH_AND_RESET(6) -> %#llx\n", rc);
++	wifi_st.pas_ok = (rc == 0);
++	return wifi_st.pas_ok;
++}
++
++static void
++w_wifi_thread(void *arg, wait_result_t wr)
++{
++	(void)arg; (void)wr;
++	uint64_t sup = 0;
++	uint64_t rc = w_scm(AST_SCM_PAS_IS_SUPP, 0x01U, WPSS_PAS_ID, 0, 0, &sup);
++	printf("SWEET WIFI-AST: PAS_IS_SUPPORTED(6) -> status=%#llx supported=%llu\n", rc, sup);
++	int smmu = sweet_smmu_probe_sid(WPSS_SMMU_SID, 1);
++	printf("SWEET WIFI-AST: apps_smmu SID %#x -> %d\n", WPSS_SMMU_SID, smmu);
++
++	wifi_st.smem = ml_io_map((vm_offset_t)AST_SMEM_PA, (vm_size_t)AST_SMEM_SIZE);
++	wifi_st.aop = ml_io_map((vm_offset_t)AST_AOP_PA, (vm_size_t)AST_AOP_SIZE);
++	wifi_st.ipcc = ml_io_map((vm_offset_t)AST_IPCC_PA, 0x1000U);
++	wifi_st.hwlock = ml_io_map((vm_offset_t)AST_HWLOCK_PA, 0x20000U);
++	if (!wifi_st.smem || !wifi_st.ipcc || !w_smem_find_part()) {
++		printf("SWEET WIFI-AST: SMEM partition (0,13) missing\n");
++		return;
++	}
++	(void)w_smp2p_init();
++	(void)w_smem_ensure_item(ITEM_GLINK_DESC, 16U, &wifi_st.desc_off, NULL);
++	(void)w_smem_ensure_item(ITEM_GLINK_OUR_Q, 0x4000U, &wifi_st.our_q_off, &wifi_st.our_q_sz);
++
++	if (!w_pas_load_wpss()) {
++		return;
++	}
++
++	/* Wait for WPSS to allocate its TX queue and bring up GLINK + QRTR WLFW (0x45) */
++	for (unsigned ms = 0; ms < 15000U && !wifi_st.wlfw_up; ms += 25U) {
++		w_smp2p_poll();
++		if (!wifi_st.their_q_sz) {
++			(void)w_smem_find_item(ITEM_GLINK_THEIR_Q, &wifi_st.their_q_off, &wifi_st.their_q_sz);
++		}
++		w_glink_pump();
++		delay_for_interval(25, NSEC_PER_MSEC);
++	}
++	if (!wifi_st.wlfw_up) {
++		printf("SWEET WIFI-AST: WLFW 0x45 did not appear (glink=%d qrtr=%d)\n",
++		    wifi_st.glink_up ? 1 : 0, wifi_st.qrtr_open ? 1 : 0);
++		return;
++	}
++
++	/* 1. IND_REGISTER (0x20): enable fw_ready (0x10) */
++	uint8_t ind_tlv[4] = { 0x10U, 1U, 0U, 1U };
++	bool ok = w_wlfw_ask(WLFW_IND_REGISTER_REQ, ind_tlv, sizeof(ind_tlv), 3000U);
++	printf("SWEET WIFI-AST: WLFW IND_REGISTER -> %d (res=%u err=%#x)\n", ok ? 1 : 0, wifi_st.qmi_rsp_res, wifi_st.qmi_rsp_err);
++
++	/* 2. HOST_CAP (0x34): num_clients=1 (TLV 0x10) */
++	uint8_t hcap_tlv[7] = { 0x10U, 4U, 0U, 1U, 0U, 0U, 0U };
++	ok = w_wlfw_ask(WLFW_HOST_CAP_REQ, hcap_tlv, sizeof(hcap_tlv), 3000U);
++	printf("SWEET WIFI-AST: WLFW HOST_CAP -> %d (res=%u err=%#x)\n", ok ? 1 : 0, wifi_st.qmi_rsp_res, wifi_st.qmi_rsp_err);
++
++	for (unsigned ms = 0; ms < 5000U && !wifi_st.fw_ready; ms += 20U) {
++		w_smp2p_poll();
++		w_glink_pump();
++		delay_for_interval(20, NSEC_PER_MSEC);
++	}
++
++	/* 3. CAP_REQ (0x24) */
++	if (w_wlfw_ask(WLFW_CAP_REQ, NULL, 0, 3000U)) {
++		wifi_st.cap_ok = true;
++		uint32_t off = 0, end = wifi_st.qmi_rsp_len;
++		while (off + 3U <= end) {
++			uint8_t t = wifi_st.qmi_rsp_buf[off];
++			uint16_t tl = w_get_le16(wifi_st.qmi_rsp_buf + off + 1);
++			off += 3U;
++			if (off + tl > end) break;
++			if (t == 0x10U && tl >= 4U) wifi_st.chip_id = w_get_le32(wifi_st.qmi_rsp_buf + off);
++			else if (t == 0x16U && tl >= 4U) wifi_st.board_id = w_get_le32(wifi_st.qmi_rsp_buf + off);
++			off += tl;
++		}
++		printf("SWEET WIFI-AST: WLFW CAP chip_id=%#x board_id=%#x\n", wifi_st.chip_id, wifi_st.board_id);
++	}
++
++	/* 4. DEVICE_INFO_REQ (0x4c) */
++	if (w_wlfw_ask(WLFW_DEVICE_INFO_REQ, NULL, 0, 3000U)) {
++		wifi_st.devinfo_ok = true;
++		uint32_t off = 0, end = wifi_st.qmi_rsp_len;
++		while (off + 3U <= end) {
++			uint8_t t = wifi_st.qmi_rsp_buf[off];
++			uint16_t tl = w_get_le16(wifi_st.qmi_rsp_buf + off + 1);
++			off += 3U;
++			if (off + tl > end) break;
++			if (t == 0x10U && tl >= 8U) wifi_st.bar0_addr = w_get_le64(wifi_st.qmi_rsp_buf + off);
++			else if (t == 0x11U && tl >= 4U) wifi_st.bar0_size = w_get_le32(wifi_st.qmi_rsp_buf + off);
++			off += tl;
++		}
++		printf("SWEET WIFI-AST: WLFW DEVICE_INFO bar0=%#llx size=%#x\n", wifi_st.bar0_addr, wifi_st.bar0_size);
++	}
++
++	/* 5. BDF download (bdwlan.bXX / bdwlan.bin + regdb.bin) */
++	char bdf_path[96];
++	snprintf(bdf_path, sizeof(bdf_path), "/private/var/db/fw/qca6750/bdwlan.b%02x", wifi_st.board_id & 0xffU);
++	bool bdf = w_wlfw_send_bdf(bdf_path, 0U, wifi_st.board_id);
++	if (!bdf) bdf = w_wlfw_send_bdf("/private/var/db/fw/qca6750/bdwlan.bin", 0U, wifi_st.board_id);
++	(void)w_wlfw_send_bdf("/private/var/db/fw/qca6750/regdb.bin", 4U, wifi_st.board_id);
++	wifi_st.bdf_ok = bdf;
++
++	/* 6. WLAN_MODE_REQ (0x22): mode=0 (MISSION) */
++	uint8_t mode_tlv[11] = { 0x01U, 4U, 0U, 0U, 0U, 0U, 0U, 0x10U, 1U, 0U, 0U };
++	if (w_wlfw_ask(WLFW_WLAN_MODE_REQ, mode_tlv, sizeof(mode_tlv), 5000U)) {
++		wifi_st.mission_ok = true;
++		printf("SWEET WIFI-AST: WLFW MODE_MISSION accepted!\n");
++	} else {
++		printf("SWEET WIFI-AST: WLFW MODE_MISSION res=%u err=%#x\n", wifi_st.qmi_rsp_res, wifi_st.qmi_rsp_err);
++	}
++
++	for (;;) {
++		w_smp2p_poll();
++		w_glink_pump();
++		delay_for_interval(500, NSEC_PER_MSEC);
++	}
++}
++
++static int
++sweet_wifi_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	char buf[256];
++	snprintf(buf, sizeof(buf),
++	    "mode=%d pas=%d smp2p=%d glink=%d qrtr=%d wlfw=%d fw_ready=%d cap=%d devinfo=%d bdf=%d mission=%d board=%#x chip=%#x bar0=%#llx",
++	    wifi_st.mode, wifi_st.pas_ok ? 1 : 0, wifi_st.smp2p_ok ? 1 : 0,
++	    wifi_st.glink_up ? 1 : 0, wifi_st.qrtr_open ? 1 : 0, wifi_st.wlfw_up ? 1 : 0,
++	    wifi_st.fw_ready ? 1 : 0, wifi_st.cap_ok ? 1 : 0, wifi_st.devinfo_ok ? 1 : 0,
++	    wifi_st.bdf_ok ? 1 : 0, wifi_st.mission_ok ? 1 : 0,
++	    wifi_st.board_id, wifi_st.chip_id, (unsigned long long)wifi_st.bar0_addr);
++	return sysctl_handle_string(oidp, buf, sizeof(buf), req);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, sweet_wifi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sweet_wifi_sysctl, "A", "Asteroids WCN6750 WPSS/WLFW status");
++
++void
++sweet_wifi_asteroids_probe(void)
++{
++	int mode = 0;
++	if (!sweet_board_asteroids() || wifi_st.started) {
++		return;
++	}
++	if (!PE_parse_boot_argn("sweetwifi_ast", &mode, sizeof(mode))) {
++		(void)PE_parse_boot_argn("sweetwifi", &mode, sizeof(mode));
++	}
++	if (mode <= 0) {
++		return;
++	}
++	wifi_st.started = true;
++	wifi_st.mode = mode;
++	thread_t th;
++	if (kernel_thread_start(w_wifi_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
+ 	}
+ }

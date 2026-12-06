@@ -1,0 +1,205 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 819a392..51314e1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -38,6 +38,7 @@
+  * the first swap on (it still reaches the persistent log; panics draw).
+  */
+ #include "SweetSurface.h"
++#include <IOKit/IOBufferMemoryDescriptor.h>
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_bootlog_stop(void);     /* osfmk/console/video_console.c: the -v boot log stops at the first frame */
+@@ -307,6 +308,9 @@ public:
+ 	uint64_t      fBufPA[3];
+ 	uintptr_t     fBufVA[3];
+ 	IOMemoryMap  *fBufMap[3];
++	IOBufferMemoryDescriptor *fBufMem[3];
++	uint32_t      fIntfFlushMask;
++	uint32_t      fFlipChecks, fFlipUnderruns;
+ 	void          mdpProbe(void);
+ 	bool          flipSetup(void);
+ 	void          scanTo(uint32_t idx);
+@@ -849,6 +853,14 @@ AppleCLCD::start(IOService *provider)
+ 			IOLog("SWEET FB: backlight fade off (sweetfb_blfade=0): black in one step\n");
+ 		}
+ 	} else if (sweet_board_asteroids()) {
++		int flip = 1;
++		PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
++		if (flip > 0) {
++			mdpProbe();
++			if (fPipe >= 0 && !flipSetup()) {
++				IOLog("SWEET FB: asteroids flip setup failed; drawing into the boot framebuffer\n");
++			}
++		}
+ 		/*
+ 		 * Nothing Phone (3a): the AMOLED panel takes DCS commands through DSI0 (bsd/dev/sweet_dsi_asteroids.c, after
+ 		 * rootstockos T37). sweetpanel=1 (default): display off/on follows iOS's power state; 2: also the
+@@ -1477,12 +1489,16 @@ static const struct {
+ 	{ "DMA3", 0x2b000, 1u << 25, false },
+ };
+ #define SWEET_MDP_PA            0x0ae00000u
+-#define SWEET_MDP_SIZE          0x82000u
+-#define SWEET_MDP_CTL0          0x02000u
++#define SWEET_MDP_SIZE          (sweet_board_asteroids() ? 0x84000u : 0x82000u)
++#define SWEET_MDP_CTL0          (sweet_board_asteroids() ? 0x16000u : 0x02000u)
+ #define SWEET_MDP_CTL_FLUSH     0x18u
+-#define SWEET_MDP_CTL_BIT       (1u << 17)
++#define SWEET_MDP_CTL_INTF_ACT  0xf4u
++#define SWEET_MDP_CTL_INTF_FL   0x110u
++#define SWEET_MDP_CTL_BIT       (sweet_board_asteroids() ? (1u << 31) : (1u << 17))
+ #define SWEET_MDP_LM0           0x45000u
+-#define SWEET_MDP_INTF1         0x6b800u
++#define SWEET_MDP_INTF1         (sweet_board_asteroids() ? 0x36000u : 0x6b800u)
++#define SWEET_MDP_INTF_INTR_ST  0x1c4u
++#define SWEET_MDP_INTF_INTR_CLR 0x1c8u
+ #define SSPP_SRC_SIZE           0x00u
+ #define SSPP_SRC_IMG_SIZE       0x04u
+ #define SSPP_SRC_XY             0x08u
+@@ -1557,6 +1573,10 @@ sweet_fb_restore_boot_scanout(void)
+ 	}
+ 	sweet_mdp_restore_apply();
+ 	__asm__ volatile ("dsb sy" ::: "memory");
++	if (sweet_board_asteroids()) {
++		*(volatile uint32_t *)(sweet_mdp_restore.base + SWEET_MDP_CTL0 + SWEET_MDP_CTL_INTF_FL) = (1u << 1);
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
+ 	*(volatile uint32_t *)(sweet_mdp_restore.base + SWEET_MDP_CTL0 + SWEET_MDP_CTL_FLUSH) =
+ 	    sweet_mdp_restore.flush;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -1585,6 +1605,49 @@ AppleCLCD::mdpProbe(void)
+ 		IOLog("SWEET MDP: map failed\n");
+ 		return;
+ 	}
++	if (sweet_board_asteroids()) {
++		static const struct { uint32_t idx, clk_off, clk_bit; } ast_pipes[4] = {
++			{ 0, 0x2ac, 0 }, /* VIG0 */
++			{ 4, 0x2ac, 8 }, /* DMA0 */
++			{ 5, 0x2b4, 8 }, /* DMA1 */
++			{ 6, 0x2c4, 8 }, /* DMA2 */
++		};
++		vm_offset_t top = fMdp + 0x1000u;
++		for (uint32_t k = 0; k < 4; k++) {
++			uint32_t i = ast_pipes[k].idx;
++			uint32_t was = mdp_rd(top, ast_pipes[k].clk_off);
++			uint32_t bit = 1u << ast_pipes[k].clk_bit;
++			if (!(was & bit)) {
++				mdp_wr(top, ast_pipes[k].clk_off, was | bit);
++				IODelay(50);
++			}
++			vm_offset_t p = fMdp + sweet_mdp_pipes[i].off;
++			uint32_t src = mdp_rd(p, SSPP_SRC0_ADDR), stride = mdp_rd(p, SSPP_YSTRIDE0);
++			IOLog("SWEET MDP: %s src0 0x%08x stride 0x%x size 0x%08x out 0x%08x fmt 0x%08x op 0x%08x%s\n",
++			    sweet_mdp_pipes[i].name, src, stride, mdp_rd(p, SSPP_SRC_SIZE), mdp_rd(p, SSPP_OUT_SIZE),
++			    mdp_rd(p, SSPP_SRC_FORMAT), mdp_rd(p, SSPP_OP_MODE),
++			    src == (uint32_t)fPhys ? "  <- boot framebuffer" : "");
++			if (src == (uint32_t)fPhys && fPipe < 0) {
++				fPipe = (int)i;
++				fBootSrc = src;
++				fBootStride = stride;
++			} else if (!(was & bit)) {
++				mdp_wr(top, ast_pipes[k].clk_off, was);
++			}
++		}
++		vm_offset_t ctl = fMdp + SWEET_MDP_CTL0;
++		fIntfFlushMask = mdp_rd(ctl, SWEET_MDP_CTL_INTF_ACT);
++		if (fIntfFlushMask == 0) {
++			fIntfFlushMask = (1u << 1);
++		}
++		IOLog("SWEET MDP: asteroids CTL0 active_intf 0x%08x flush 0x%08x pipe %s\n",
++		    fIntfFlushMask, mdp_rd(ctl, SWEET_MDP_CTL_FLUSH),
++		    fPipe >= 0 ? sweet_mdp_pipes[fPipe].name : "NOT FOUND");
++		if (fPipe >= 0) {
++			mdp_wr(fMdp + SWEET_MDP_INTF1, SWEET_MDP_INTF_INTR_CLR, 1u);
++		}
++		return;
++	}
+ 	for (uint32_t i = 0; i < sizeof(sweet_mdp_pipes) / sizeof(sweet_mdp_pipes[0]); i++) {
+ 		vm_offset_t p = fMdp + sweet_mdp_pipes[i].off;
+ 		uint32_t src = mdp_rd(p, SSPP_SRC0_ADDR), stride = mdp_rd(p, SSPP_YSTRIDE0);
+@@ -1799,21 +1862,36 @@ AppleCLCD::flipSetup(void)
+ 	fBufPA[0] = fPhys;
+ 	fBufVA[0] = fPixels;
+ 	for (uint32_t i = 1; i < 3; i++) {
+-		fBufPA[i] = (uint64_t)fPhys + first + slot * (i - 1);
+-		if (fBufPA[i] + bytes > region_end || (fBufPA[i] >> 32)) {
+-			return false;
+-		}
+-		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(fBufPA[i],
+-		    (IOByteCount)bytes, kIODirectionInOut);
+-		if (md == NULL) {
+-			return false;
+-		}
+-		fBufMap[i] = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+-		md->release();
+-		if (fBufMap[i] == NULL) {
+-			return false;
++		if (sweet_board_asteroids()) {
++			fBufMem[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++			    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
++			    (mach_vm_size_t)bytes, 0x00000000fffff000ULL);
++			if (fBufMem[i] == NULL) {
++				return false;
++			}
++			fBufPA[i] = fBufMem[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++			fBufVA[i] = (uintptr_t)fBufMem[i]->getBytesNoCopy();
++			if (fBufVA[i] == 0 || fBufPA[i] == 0 || fBufPA[i] + bytes > 0x100000000ULL) {
++				OSSafeReleaseNULL(fBufMem[i]);
++				return false;
++			}
++		} else {
++			fBufPA[i] = (uint64_t)fPhys + first + slot * (i - 1);
++			if (fBufPA[i] + bytes > region_end || (fBufPA[i] >> 32)) {
++				return false;
++			}
++			IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(fBufPA[i],
++			    (IOByteCount)bytes, kIODirectionInOut);
++			if (md == NULL) {
++				return false;
++			}
++			fBufMap[i] = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++			md->release();
++			if (fBufMap[i] == NULL) {
++				return false;
++			}
++			fBufVA[i] = (uintptr_t)fBufMap[i]->getVirtualAddress();
+ 		}
+-		fBufVA[i] = (uintptr_t)fBufMap[i]->getVirtualAddress();
+ 		if (fHw) {
+ 			bzero((void *)fBufVA[i], (size_t)bytes);
+ 		} else {
+@@ -1886,6 +1964,23 @@ AppleCLCD::waitLatch(void)
+ 	uint32_t mask = fLastFlush ? fLastFlush : (sweet_mdp_pipes[fPipe].flush | SWEET_MDP_CTL_BIT);
+ 
+ 	if (!(*flush & mask)) {
++		if (sweet_board_asteroids() && fFlip && fFlipChecks < 30) {
++			uint32_t intr = mdp_rd(fMdp + SWEET_MDP_INTF1, SWEET_MDP_INTF_INTR_ST);
++			if (intr & 1u) {
++				mdp_wr(fMdp + SWEET_MDP_INTF1, SWEET_MDP_INTF_INTR_CLR, 1u);
++				fFlipUnderruns++;
++				IOLog("SWEET FB: asteroids MDSS underrun after %u flips; restoring boot framebuffer\n", fFlipChecks);
++				volatile uint32_t *p = (volatile uint32_t *)(fMdp + sweet_mdp_pipes[fPipe].off);
++				p[SSPP_SRC0_ADDR / 4] = (uint32_t)fBufPA[0];
++				p[SSPP_YSTRIDE0 / 4] = fBootStride;
++				__asm__ volatile ("dsb sy" ::: "memory");
++				*(volatile uint32_t *)(fMdp + SWEET_MDP_CTL0 + SWEET_MDP_CTL_INTF_FL) = fIntfFlushMask ? fIntfFlushMask : (1u << 1);
++				*(volatile uint32_t *)(fMdp + SWEET_MDP_CTL0 + SWEET_MDP_CTL_FLUSH) = sweet_mdp_pipes[fPipe].flush | SWEET_MDP_CTL_BIT;
++				fFlip = false;
++				fFront = 0;
++			}
++			fFlipChecks++;
++		}
+ 		return;
+ 	}
+ 	uint64_t t0 = mach_absolute_time();
+@@ -1942,6 +2037,10 @@ AppleCLCD::scanAddr(uint32_t pa, uint32_t stride, bool hwFrame)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	uint32_t fl = sweet_mdp_pipes[fPipe].flush | SWEET_MDP_CTL_BIT | (fLmPending ? SWEET_MDP_LM0_FLUSH : 0);
+ 	fLmPending = false;
++	if (sweet_board_asteroids()) {
++		*(volatile uint32_t *)(fMdp + SWEET_MDP_CTL0 + SWEET_MDP_CTL_INTF_FL) = fIntfFlushMask ? fIntfFlushMask : (1u << 1);
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
+ 	*(volatile uint32_t *)(fMdp + SWEET_MDP_CTL0 + SWEET_MDP_CTL_FLUSH) = fl;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	fLastFlush = fl;
